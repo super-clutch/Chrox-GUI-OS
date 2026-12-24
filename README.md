@@ -1,205 +1,406 @@
-# Fascon 1.0
+# Chrox 1.0
 
-**English** | [日本語](#日本語)
+**日本語** | [English](#english)
 
-Fascon is a Rust-like language with **no lifetime annotations**. Its memory safety is checked at compile time, and it compiles to readable C that GCC and Clang optimize well. Version 1.0 adds arenas with generation-tagged Ids, `own T` trees and fixed-address MMIO regions, and boots a small GUI kernel on AArch64 with no BIOS.
+Chrox（クロックス）は、カーネルからデスクトップまでを **Fascon 1.0** で書いた、x86_64 の PC 用 OS です。UEFI とレガシー BIOS
+の両方で起動するハイブリッド ISO として作り、CPU のコアごとに役割を分けて動きます。日本語の表示と入力ができるデスクトップ、
+ネットワーク、音声、そして Windows と並べて入れられる NVMe へのインストーラを備えています。
 
-![A window with two buttons, drawn by a Fascon kernel on BIOS-less QEMU](docs/images/gui-frame1.png)
+![Chrox のデスクトップ](docs/images/chrox-desktop.png)
 
-```rust
-type ProcessId<@a: Process> = Id<@a>;          // an Id coloured by its arena: 32 bits, the split is the compiler's job
+> 版の名前は **Chrox 1.0** で固定です。動作は QEMU（q35、SeaBIOS / OVMF）で確かめています。実機では未確認です。
 
-struct Process {
-    pid: u32,
-    parent: Option<ProcessId<@process>>,        // cycles are Ids, never references
-    first_child: Option<ProcessId<@process>>,
-    next_sibling: Option<ProcessId<@process>>,
-}
-arena @process: Process[64];                    // a static table in .bss
+## 目次
 
-#[framebuffer]
-mmio @fb: [[u32; 800]; 600] at 0x4800_0000;     // VRAM: the shape is the type, no raw pointers, no unsafe
+- [特長](#特長)
+- [この版で増えたこと](#この版で増えたこと)
+- [状態](#状態)
+- [すぐ試す](#すぐ試す)
+- [使い方の早見表](#使い方の早見表)
+- [カスタマイズとセキュリティ権限](#カスタマイズとセキュリティ権限)
+- [インストール](#インストール)
+- [しくみ](#しくみ)
+- [ビルド](#ビルド)
+- [試験](#試験)
+- [ライセンス](#ライセンス)
 
-struct Window { title: Str, ok: own Button, cancel: own Button }   // one allocation, freed in one go
+## 特長
+
+- **Fascon 1.0 で書いた OS**: カーネル・デスクトップ・アプリ・ドライバ（ネットワーク・音声・NVMe）は、ライフタイム注釈のない
+  Rust 風の言語 Fascon で書かれています。メモリ安全性はコンパイル時に検査され、`unsafe` と生ポインタはありません。データは固定の
+  arena に置き、世代つきの Id で指すので、解放したものを指す Id は使えません。整数のあふれも検出します。ハードウェアに直接触る
+  最小の部分（BSP）だけが C とアセンブリです。
+- **コアごとの役割**: コアの間はチャネルと守られた共有領域だけでつながり、Fascon コンパイラのマルチコア検査が守りのない読み書きを
+  止めます。
+
+  | コア | 役割 |
+  | --- | --- |
+  | 0 | デスクトップ（ウィンドウ・ダーティ矩形の転送）、キーボード・マウス、日本語入力、ストレージとインストーラ |
+  | 1 | 音声（Intel HD Audio、ビットパーフェクト / 3D） |
+  | 2 | ネットワーク（e1000 / e1000e、IPv4、NIC の入口のファイアウォール） |
+  | 3 以降 | 計算（`hpc bench`・`hpc mandel` の並列ジョブ） |
+
+- **日本語**: Noto Sans Mono CJK の文字と、ローマ字かな・SKK 形式の辞書によるかな漢字変換。デスクトップの表示言語は English と
+  日本語を切り替えられます。
+- **安全側の既定**: ファイアウォールは既定でオン（外から勝手に来た接続は拒否）、JavaScript エンジンなし、TLS なしの HTTPS は拒否。
+  セキュリティを弱める変更には管理者の許可が必要です。
+- **こわさないインストーラ**: Windows や Linux の入ったディスクの空き領域にだけ書き、既存のパーティションと ESP の既存ファイルには
+  触れません。書き込みはドライバの段の「柵」で決まった範囲の中に閉じ込めています。
+
+## この版で増えたこと
+
+2026 年 12 月の追加です（版の名前は 1.0 のまま）。
+
+| 機能 | 内容 |
+| --- | --- |
+| ショートカットの設定 | 16 の動作のキーを、設定の画面（「変更」を押してからキーを押す）か `keys` コマンドで変えられます。アプリと IME が使うキー、修飾キーなしのキー、ほかの動作と重なるキーは断ります。Super キーに対応（単独で押すとスタートメニュー） |
+| ウィンドウの最大化 | タイトルバーのボタン・ダブルクリック・Super+↑ で最大化と元に戻す。Super+← / → と画面の端へのドラッグで左右の半分。最大化したウィンドウを引くと元の大きさに戻ります。ターミナルはそのときの幅で折り返し直します |
+| アプリの削除 | テキストエディタとインストーラを削除・復元できます（管理者の許可が必要）。ブラウザとシステムのアプリは削除できません |
+| システムのカスタマイズ | 表示言語・アクセントの色（6 色）・壁紙（6 種）・アイコン・時計（12 / 24 時間制）・ポインタの速さ・ダブルクリックの間隔。セキュリティの権限を守ることが前提で、弱める変更は管理者の許可（PIN か確認コード）が必要です。設定はインストール先のディスクに保存します |
+
+自己診断は 12 項目から 19 項目に増え、QEMU で 19 / 19 成功しています。
+
+## 状態
+
+「検証済み」は QEMU で動かして確かめたものです。
+
+| 分野 | 状態 | 内容 |
+| --- | --- | --- |
+| 起動 | ✅ 検証済み | Limine 11.4.1、UEFI と BIOS（CD / ISO）。BIOS で USB メモリから起動するには `limine bios-install` が必要（[ビルド](#ビルド)） |
+| CPU・メモリ | ✅ 検証済み | CPUID（AVX2・FMA3・AVX-VNNI・AVX-512・AES-NI・SHA・RDRAND・RDSEED）、XSAVE、PAT の WC フレームバッファ、NX・SMEP・SMAP・PCID・1 GiB ページ、ACPI MADT による SMP（最大 64 コア、INIT-SIPI-SIPI、x2APIC）、MSI / MSI-X。`chrox.cores=N`・`chrox.safe=1` |
+| デスクトップ | ✅ 検証済み | ウィンドウ（最大化・左右の半分・元に戻す）・タスクバー・スタートメニュー・トレイ時計、AVX2 / AVX-512 の転送、日本語表示 |
+| カスタマイズ | ✅ 検証済み | 表示言語・色・壁紙・アイコン・時計・ポインタ・ダブルクリック、ショートカット 16 動作。Chrox data パーティションへ保存 |
+| アプリの削除 | ✅ 検証済み | テキストエディタとインストーラを削除・復元（管理者）。ブラウザとシステムのアプリ（ターミナル・システムモニタ・ファイル・設定・ネットワーク・Chrox について）は削除できない |
+| 権限の保護 | ✅ 検証済み | 弱める変更は、カーネルが最前面に描く確認ダイアログで管理者の許可。PIN（塩つき SHA-256 × 4096 回、5 回の誤りで 30 秒〜15 分待機、再起動しても解除されない）か、PIN 未設定なら 4 桁の確認コード。自動ロック（1 / 5 / 15 分）と監査ログ |
+| 日本語入力 | ✅ 検証済み | ローマ字 → かな、SKK 形式の辞書でかな漢字変換（半角/全角キー、US 配列は Alt+` か Ctrl+Space） |
+| アプリ | ✅ 検証済み | ターミナル、システムモニタ、テキストエディタ、ファイル（RAM）、ネットワーク、ブラウザ、設定、インストーラ、Chrox について |
+| ネットワーク | ✅ 検証済み | Intel e1000 / e1000e（82540EM・82545EM・82574L ほか）、ARP・IPv4・ICMP・UDP・DHCP・DNS・TCP（HTTP/1.1 クライアント）、ステートフル・ファイアウォール |
+| 音声 | ✅ 検証済み | Intel HD Audio。ビットパーフェクト（WAV に録った 144,000 フレームが完全一致）、3D（Brown・Duda の構造 HRTF、f64 の処理、TPDF ディザ。左右差 ±12 dB・±0.65 ms を確認） |
+| ストレージ | ✅ 検証済み | NVMe、GPT（主・予備とも CRC32 検査）、FAT32 の読み書き（長いファイル名つき） |
+| インストーラ | ✅ 検証済み | ① デュアルブート（非破壊）② ディスク全体。UEFI 起動項目（NVRAM）の登録 |
+| ブラウザ | ⚠️ 一部 | タブ、http:// のページを文字・見出し・箇条書き・リンクで表示、[JS: OFF] がタブごとの既定。CSS・画像はなし |
+| 未実装 | ❌ | TLS 1.3 / PQC（`https://` は断ります）、JavaScript エンジン（QuickJS は未同梱）、動画、GPU ドライバ（ファームウェアのフレームバッファを使用）、Wi-Fi・Bluetooth、USB（xHCI）、AHCI / SATA、IOMMU、Wine、Windows 用インストーラ（`.exe`） |
+
+**実機での注意**: キーボードとマウスは PS/2（i8042）だけです。ノート PC の内蔵キーボードの多くは PS/2 互換で動きますが、USB の
+キーボード・マウスはファームウェアの互換機能がなければ動きません（xHCI ドライバは未実装）。ネットワークは e1000 / e1000e だけ、
+ディスクは NVMe だけです。
+
+## すぐ試す
+
+1. **ISO を用意する**: Releases に公開してあれば `chrox-oss.iso` と `chrox-oss.iso.sha256` をダウンロードします。なければ
+   [ビルド](#ビルド)で作ります。
+2. **壊れていないか確かめる**: Windows の PowerShell では `Get-FileHash .\chrox-oss.iso -Algorithm SHA256` の値が
+   `.sha256` の中の値と同じなら OK（大文字と小文字の違いは気にしない）。Linux / WSL では `sha256sum -c chrox-oss.iso.sha256`。
+3. **QEMU で起動する**:
+
+   ```sh
+   qemu-system-x86_64 -M q35 -cpu max -m 2G -smp 4 -cdrom chrox-oss.iso \
+     -nic user,model=e1000 -device intel-hda -device hda-output
+   ```
+
+   UEFI で試すときは OVMF を足します（例: `-drive if=pflash,format=raw,readonly=on,file=/usr/share/OVMF/OVMF_CODE_4M.fd
+   -drive if=pflash,format=raw,file=vars.fd`）。インストーラを試すときは NVMe の仮想ディスクを足します
+   （`-drive file=disk.img,if=none,id=d0 -device nvme,serial=1,drive=d0`）。
+4. **USB メモリで実機へ**: Rufus（DD モード）・balenaEtcher・`dd` などで書き込みます。
+
+## 使い方の早見表
+
+| 操作 | キー / コマンド |
+| --- | --- |
+| アプリを開く | 左のアイコンをクリック、スタートメニュー（Super キー）、Ctrl+Alt+T / M / E / F / B / S / N（ターミナル・モニタ・エディタ・ファイル・ブラウザ・設定・ネットワーク） |
+| ウィンドウ | タイトルバーの □ かダブルクリックで最大化・元に戻す、Super+↑ 最大化、Super+← / → 左右の半分、Super+↓ 元に戻す・最小化、Super+D デスクトップ、Alt+Tab 次のウィンドウ、Alt+F4 閉じる、画面の上・左・右の端へドラッグ、`win max` / `win restore` |
+| 日本語入力の切り替え | 半角/全角、US 配列は Alt+` か Ctrl+Space（`kbd us` / `kbd jis` で配列を変更） |
+| ショートカット | 設定 → ショートカット（「変更」を押してからキーを押す。Esc で取り消し、Backspace で「なし」）、`keys`、`keys set maximize super+up`、`keys reset all` |
+| カスタマイズ | 設定 → 外観、`theme lang ja`、`theme accent teal`、`theme wallpaper ocean`、`theme clock 12`、`theme mouse 3` |
+| アプリの削除 | 設定 → アプリ、`apps`、`apps remove editor`、`apps restore editor`（管理者の許可） |
+| 管理者 | 設定 → セキュリティ、`admin`、`admin unlock`、`admin pin`、`admin lock`（Super+L）、`admin log`、`config`、`config save` |
+| ネットワーク | `net`、`dhcp`、`ping 10.0.2.2 3`、`dns example.com`、`http example.com /`、`fw`、`fw allow 8080` |
+| 音声 | `audio`、`audio tone 440 2`、`audio test 3`、`audio 3d 8`、`audio mode bitperfect` / `audio mode 3d`、`audio rate 96000` |
+| ディスク | `disk`、`install`、`install dualboot yes`、`install clean ERASE` |
+| そのほか | `help`、`cpu`、`pci`、`hpc bench`、`selftest`、`shutdown` |
+
+## カスタマイズとセキュリティ権限
+
+設定アプリ（Ctrl+Alt+S）は「一般・外観・ショートカット・アプリ・セキュリティ」の 5 ページです。カスタマイズは、セキュリティの
+権限を守ることを前提に作っています。
+
+![設定アプリの外観のページ（日本語表示）](docs/images/chrox-settings.png)
+
+![管理者の許可のダイアログ（カーネルが最前面に描き、キーボードとマウスだけが答えられる）](docs/images/chrox-admin-prompt.png)
+
+- **誰でもすぐ変えられるもの**: 表示言語・色・壁紙・アイコン・時計・ポインタ・ダブルクリック・キー配列・ショートカット。
+  セキュリティを強める変更（ファイアウォールをオン、ポートを閉じる、ping に応答しない）も許可なしですぐ反映されます。
+- **管理者の許可が必要なもの**: ファイアウォールのオフ、受信ポートの許可、ping への応答、アプリの削除と復元、管理者 PIN と
+  自動ロックの変更、設定の初期化、PIN を設定したあとのインストーラ。
+- **許可の出し方**: カーネルが画面の最前面に確認ダイアログを描き、ほかの操作を止めます。答えられるのはキーボードとマウスだけで、
+  アプリや Web ページからは答えられません。PIN を設定していれば PIN を、未設定なら画面に出る 4 桁のコードを入力します。許可すると
+  自動ロックの時間（既定 5 分）だけ管理者モードになり、タスクバーに残り時間が出ます。Super+L かそのバッジのクリックで、いつでも
+  終えられます。
+- **PIN の保存**: PIN そのものは保存しません。16 バイトの乱数の「塩」と、SHA-256 を 4096 回重ねた要約だけを保存し、比較は定数
+  時間です。5 回続けて間違えると 30 秒から倍々に最大 15 分まで待たせます。間違えた回数も保存するので、再起動しても待ち時間は
+  解除されません。
+- **カスタマイズでは変えられないもの**: NX / SMEP / SMAP、壊れたフレームの破棄、インストーラの書き込みの柵、JavaScript エンジン
+  なし、TLS なしの HTTPS の拒否。
+- **保存先**: インストールしたディスクの Chrox data パーティションの先頭 1 MiB（インストーラが予約した場所）に、CRC32 つきの記録を
+  2 か所（A / B）交互に書きます。書く前にパーティションと見出しを確かめ直し、書き込みの柵でその 4 KiB の外へは書けません。
+  ライブ起動（Chrox data なし）では RAM の中だけで、再起動で既定に戻ります。ファイアウォールのオフ・開けたポート・ping への応答・
+  管理者モードは保存せず、起動のたびに安全な既定（ファイアウォールはオン）に戻ります。
+- **アプリの削除**: Chrox のアプリはカーネルに組み込まれているので、削除とは「デスクトップ・メニュー・`open`・ショートカットから
+  消し、起動できなくする」ことです。コードは残るので、設定 → アプリからいつでも元に戻せます。起動メニューの
+  「Chrox 1.0 (installer)」で起動したときは、削除していてもその起動の間だけインストーラを使えます。
+
+## インストール
+
+起動メニューの「Chrox 1.0 (installer)」、デスクトップの「Install」、またはターミナルから使います。書き込む前に、何をするかを必ず
+表示します（`install` で計画だけを表示）。管理者 PIN を設定している場合は、実行の前に許可を求めます。
+
+### ① デュアルブート（非破壊）
+
+```
+install dualboot yes
 ```
 
-## Extensions (same version 1.0): one language for BIOS, OS, GUI and applications on x86_64 and AArch64
+- 既存のパーティション（Windows・Linux）と ESP の既存ファイルには **一切触れません**。
+- GPT の空き項目に「Chrox system」（FAT32、300 MiB〜1 GiB）と「Chrox data」を足し、**未割り当ての領域だけ** に作ります。
+- ESP には空きクラスタだけを使って `\EFI\chrox\BOOTX64.EFI`（Limine）と `limine.conf` を足します。
+- UEFI の起動項目「Chrox 1.0」を足して `BootOrder` の先頭に置きます（ほかの項目は変えません）。起動すると Limine のメニューに
+  Chrox・Windows Boot Manager・ESP に見つかった Linux（ubuntu / debian / fedora / opensuse / arch の shim か GRUB）が並びます。
+- 書き込みは「GPT・ESP・新しい 2 つのパーティション」以外へ出られないよう、ドライバの段で柵を張っています。
+- 空きが 364 MiB 未満なら何もしません。Windows の場合は先に「ディスクの管理」→ 対象のボリュームを右クリック →
+  「ボリュームの縮小」で空きを作ってください（BitLocker が有効なら、Windows 側で回復キーを控え、必要に応じて一時停止してから）。
 
-```rust
-fn main() {
-    let task = create_process(100);              // no type annotations: inferred as Id<pcb_table>
-    pcb_table[task].state = 1;                   // no `@`: the generation-verified .get_mut(task)
-    com1 = b;                                    // port_io: x86_64 `out dx, al`, AArch64 → PL011 MMIO
-    let data = own_alloc(Block);                 // zero-filled own Block, freed at the end of the scope
-}
-fn create_process(pid: u32) -> Id<pcb_table> { pcb_table.alloc(Pcb { pid: pid, state: 0 }).unwrap() }
-struct Pcb { pid: u32, state: u8 }               // declarations in any order (two-pass analysis)
-arena pcb_table: Pcb[64];
-bump_arena scratch: Node[256];                   // O(1) bulk release when the allocating function returns
-port_io com1 at_port 0x3f8;
+### ② ディスク全体（消去）
+
+```
+install clean ERASE
 ```
 
-- **Type inference** without annotations (F0282 eradicated), **names without `@`**, **free declaration order** (F2104 only for names declared nowhere).
-- **bump_arena**: allocation advances a top; every exit of the allocating function rewinds it with one store. Ids are 64-bit generation-tagged, so a stale Id is still caught.
-- **port_io**: the x86 I/O port space, separate from MMIO. `--target x86_64` emits `in` / `out`; `--target aarch64` remaps to MMIO (COM1 → the PL011).
-- **own_alloc(T)**: dynamic allocation by type name, no generics; own children are zero-filled and packed into the same block.
-- **Automatic reframing** (`#![reframing(rust)]` or `--reframing=rust`): ordinary Rust syntax (`static mut` + `#[link_section]`, `arena!` / `bump_arena!` / `port_io!` / `own_alloc!`, `println!` formatting, `unsafe`, `pub`, char literals, lifetimes, `while let`) is rewritten into Fascon and checked by Fascon's rules. `--emit-strict-fascon` writes the fully typed, desugared "functional-safety review" form, which compiles back to the same C.
-- **Virtual BIOS**: `fascon bios app.fsc` builds a QEMU `-bios` image for x86_64 (reset vector → long mode → kernel) and for AArch64 (flash → RAM) from one source; `fascon qemu app.fsc --target x86_64` boots it.
-- **Speed unchanged**: existing programs compile to the same C as 1.0.0 (`tools/compare_c.py`).
+保護 MBR と新しい GPT（ESP 128 MiB〔4K セクタのディスクは 260 MiB〕・Chrox system・Chrox data）を作り、ディスクの中身をすべて
+消します。`\EFI\BOOT\BOOTX64.EFI` に置くので、起動項目がなくてもそのディスクから起動できます。インストーラの画面では、赤いボタンを
+6 秒以内に 2 回押したときだけ実行します。
 
-See [docs/SPEC-1.0-EXT.md](docs/SPEC-1.0-EXT.md) and the examples `gui_dual.fsc`, `bios_dual.fsc`, `rust_style.rs`, `app_wordfreq.fsc`, `own_callbacks.fsc`.
+### 対応している範囲
 
-## How it stays safe without lifetimes
+NVMe のディスクだけです（AHCI / SATA・USB ストレージは未対応）。デュアルブートは UEFI と GPT のディスクが前提です。ESP は FAT32 で
+ある必要があります。
 
-1. **References are second-class.** They appear only as parameters and `if let` / `match` bindings and can never be stored, so they die inside the block that made them (F0515).
-2. **Ids are coloured by their arena.** An `Id<@file>` cannot be used with `@process` (F2101); `type FileId<@a: File>` checks the element type (F2102).
-3. **Generation tags.** An Id is [generation 32−K | index K], with K chosen from the arena's capacity (65,536 slots → 16 | 16; 64 slots → 26 | 6), so every arena lasts for about 2.1–4.3 billion allocations. Freeing a slot bumps its generation, so a stale Id gives `None` instead of someone else's data (no ABA). Exhausted slots retire instead of wrapping.
-4. **No branch on an unproven Id.** The index is masked into a table of 2^K + 1 slots, so no Id can address outside it. A read through an unproven Id only sets a latch, a write lands on a sentinel slot, and the program stops at the next commit point (before a call, output or return) with memory intact.
+## しくみ
 
-Checks that can be proven at compile time disappear from the C, and the rest do not branch: in the example kernel 9 of 50 generation checks are proven away, 34 are branch-free and the remaining 7 are the `Option` lookups the source branches on itself. `for id in @task { total += @task[id].vruntime; }` becomes one straight, unrolled scan of the table (`examples/vruntime_scan.fsc`), and the VRAM wallpaper loop compiles to the same NEON code as a hand-written raw-pointer loop.
-
-**November 2026 update (version unchanged).** Table scans no longer branch per slot. A general `for id in @a` reads a live bitmap one 64-slot word at a time and finds the next live slot with ctz (TZCNT on x86-64, RBIT + CLZ on AArch64). Filtered counts, filtered sums and min / max with their Id become branch-free masked scans, and commit points move out of fixed-trip loops. Each arena table keeps its bookkeeping in a 128-byte block of its own, and `#[repr(align(N))]` aligns structs. Arenas sit in a 2 MiB-aligned section: on the BSP that is one 1 GiB block or 2 MiB blocks with the contiguous hint, and on Linux PCs `madvise(MADV_HUGEPAGE)`. An `own` value that never leaves its function goes to a stack-like frame region. On the benchmark the plain scan went from 0.74 / 0.71 to 0.63 / 0.57 ns per task (GCC / clang, 2.1 GHz). See [docs/PERF-1.0.md](docs/PERF-1.0.md).
-
-**Columns (same version).** Every `for id in @a` reduction now reads a column holding just the values it reads, instead of the 32-byte slots: 8 or 4 bytes per task for sums and filtered sums, 1 bit for filtered counts, an 8-byte key for min / max picks. The compiler adds the columns, keeps them in step at every write (alloc, free, writes by Id, the end of a `get_mut` borrow or of a `match` / `if let` binding of a place in the slot, calls given `&mut`), and `@a.get(id)` still returns a pointer into the slot. On the benchmark the plain sum went from 0.45–0.54 to 0.10–0.21 ns per task and pick_next from 0.49–0.63 to 0.07–0.21 ns: under one cycle per task in every build (3.85 GHz). Loops that write a field a column reads pay for it; `--columns off` gives the earlier tables. See phase 4 of [docs/PERF-1.0.md](docs/PERF-1.0.md).
-
-**True SoA (same version).** Fields that qualify now leave the slot and their column becomes the only copy, so a write to them is one store (`--columns mirrored` keeps the earlier mirrored columns). Against hand-written C (AoS) on one KVM host: bulk updates and overwrites of every task take 0.44–0.86× the C time with 60,000 tasks and 0.10–0.24× with 4 million (3.1–3.5× and 1.4–2.3× before); a write to runnable tasks only takes 0.97–1.11× with GCC and 1.22–1.90× with clang; reads stay under one cycle per task with 60,000 tasks and stream at the memory bandwidth limit with 4 million. Large bulk overwrites use non-temporal stores (`--nontemporal auto|on|off`). See phase 5 of [docs/PERF-1.0.md](docs/PERF-1.0.md).
-
-**Fix (same version).** `match` / `if let` binding the whole value of a place that cannot be copied — a struct (`match @w[id].p { q => .. }`, a whole element, a local, a field behind a reference, a static), an array, or the whole of an `Option<own T>` — passed the check but generated broken C (it did not compile, or with `Option<own T>` corrupted the heap). Such a binding is now a reference to the place, as the specification says, and arrays used as whole values through a reference (`let h = a;`, `*a = b` with `a: &[T; N]`) copy the whole array. Replacing an `own` through a binding of its place is now error F0507 (assign the place instead). Other programs compile to the same C as before. See [vscode-extension/CHANGELOG.md](vscode-extension/CHANGELOG.md).
-
-**Own fields and callbacks (same version).** Struct fields can be owning pointers of any value type, and functions can take function pointers:
-
-```rust
-struct MyContext { buffer: own i32, size: i32 }   // int32_t * in C, freed together with the struct
-fn grow(c: &mut MyContext) { *c.buffer += c.size; } // `*` reaches the contents of a non-struct own
-fn for_each(a: &mut [i32; 4], f: fn(&mut i32)) { for i in 0..4 { f(&mut a[i]); } }
+```
+Limine 11.4.1 ──Multiboot2──▶ bsp/pc-x86_64-limine（C とアセンブリ: 起動・ページ表・ACPI・SMP・PCI・割り込み・フレームバッファ）
+                                   │  extern "C"（整数・bool・Id だけが境界を越える）
+                                   ▼
+                            chrox/kernel/*.fsc（Fascon 1.0。名前順に 1 つのプログラムへ結合）
 ```
 
-A struct with own fields is move-only: moves, scope ends, overwrites, `drop` and arena frees free the owns inside (`fsc_drop_MyContext` → `fascon_own_free`), and F0382 / F0507 make use after move and double free unwritable. A callback that receives a reference must be *stack_only*: it may read and write through it and pass it on, but storing it in an arena, a static, the caller's places or an own, moving it into a by-value parameter or returning it is **F0520 — reference escape constraint violated**, reported with a root-cause timeline from the higher-order call to the escape. Calls through function pointers carry the union of the effects of the functions that can be passed there, so F2502 names a callback that would free an arena slot the caller has lent out. See section 10 of [docs/SPEC-1.0-EXT.md](docs/SPEC-1.0-EXT.md) and `examples/own_callbacks.fsc`; existing programs compile to the same C.
+| ファイル | 役割 |
+| --- | --- |
+| `00_main` | 起動・コアの役割・トレイ・自己診断 |
+| `10_gfx` | 描画・日本語の文字（CJK アトラス）・テキスト |
+| `20_input` | キーボードとマウス（i8042）、Super キー |
+| `30_wm` | ウィンドウ（最大化・左右の半分）・ダーティ矩形・メニュー |
+| `33_keys` | 変えられるショートカット |
+| `40_term` | ターミナルとシェル |
+| `50_apps` | システムモニタ・テキストエディタ・ファイル |
+| `52_custom` | 外観の好み・アプリの登録簿（削除と復元） |
+| `55_settings` | 設定アプリ（5 ページ） |
+| `57_security` | 管理者の許可・PIN（SHA-256）・監査ログ |
+| `58_store` | 設定の保存（Chrox data パーティション） |
+| `60_ime` | ローマ字かな・SKK 辞書 |
+| `70_net` | e1000(e)・IPv4・TCP・ファイアウォール（コア 2） |
+| `75_browser` | タブ・HTTP・HTML を文字に |
+| `80_audio` | HD Audio・ビットパーフェクト・3D（コア 1） |
+| `85_hpc` | 並列計算（コア 3 以降） |
+| `90_storage` | NVMe・GPT・FAT32・インストーラ |
+| `95_font8` | 8x8 の英数字フォント（起動時と予備の表示） |
 
-**fascon-gc and local owns (same version).** gc_arena Ids kept inside local `own T`, `Option<own T>`, structs with own fields and arrays of them (locals, by-value parameters, temporaries, return slots) are now roots of `gc_collect`; before, they were collected and read back as `None`. Every move, drop, overwrite and `.take()` clears the C variable before the storage goes away, a temporary leaves the roots right before the call or literal that takes it, and `#[on_drop]` runs while the value is still a root. Programs without gc_arena generate the same C. See section 5.3.1 of [docs/SPEC-1.0-UNIVERSAL.ja.md](docs/SPEC-1.0-UNIVERSAL.ja.md) and `tests/ok/gc_local_own_roots.fsc`.
+- `tools/build_iso.py` が Fascon → C → clang → ld.lld → xorriso の順に ISO を作ります。日本語フォントのアトラス・SKK 辞書・
+  カーネル自身・Limine の UEFI プログラム・ライセンス文は起動モジュールとして渡し、カーネルはコピーせずにその場で読みます
+  （インストーラはここからディスクへ書き写します）。
+- コアの間はチャネル（`chan`）と `critical` で守った共有領域（`shared arena`）だけでつながります。
+- 詳しい設計と検証の記録は [docs/CHROX-1.0.ja.md](docs/CHROX-1.0.ja.md) にあります。
 
-## Quick start
+## ビルド
 
-Downloads: [Releases → v1.0.0](https://github.com/super-clutch/Fascon-programming-language/releases/tag/v1.0.0) has `fascon-1.0.0.vsix` (VS Code, every platform), the command-line archives for Windows, Linux and macOS, and `SHA256SUMS.txt`. The release page also has step-by-step usage in English and Japanese.
+必要なもの: Python 3、clang と ld.lld（x86_64 の ELF を作れるもの）、xorriso、Fascon 1.0 のコンパイラ。コンパイラは Fascon の
+VS Code 拡張（`fascon-1.0.0.vsix`）に入っている `fascon` を使います（[Fascon のリポジトリ](https://github.com/super-clutch/Fascon-programming-language)
+の Releases から入手できます）。拡張を VS Code に入れてあれば `tools/build_iso.py` が自動で見つけます（WSL2 からは Windows 側に
+入れた拡張の Linux 版も見つけます）。見つからないときは `--fascon <パス>` か環境変数 `FASCON` で指定してください。Limine 11.4.1 の
+公式バイナリは `tools/chrox/limine-pins.json` の SHA-256 で検査されます。
 
-- **VS Code:** install `fascon-1.0.0.vsix` (Extensions → "…" → Install from VSIX), run "Fascon: Show Version and Tool Check", then "Fascon: Open a 1.0 Example (kernel / GUI / dual-architecture / BIOS / Rust style / app / callbacks)" and "Fascon: Boot in QEMU (target from settings; portable = BIOS-less AArch64)".
-- **Command line:**
-
-```text
-fascon doctor                                   # what is installed, what is missing
-fascon qemu examples/kernel_core.fsc            # Mission 1: multi-arena kernel, ABA check, boots with no BIOS
-fascon qemu examples/gui_desktop.fsc            # Mission 2: GUI on ramfb
-fascon qemu examples/gui_desktop.fsc --screenshot shot.png --frames 3
-fascon build examples/kernel_core.fsc           # build/kernel_core.fascon.c + fascon2_rt.h
-fascon bios examples/bios_dual.fsc              # x86_64 + AArch64 virtual-BIOS images from one source
-fascon qemu examples/gui_dual.fsc --target x86_64    # the same GUI on x86_64 (Fascon virtual BIOS)
-fascon run examples/rust_style.rs               # plain Rust syntax through automatic reframing
-fascon run examples/own_callbacks.fsc           # own fields (own i32), moves and callbacks (stack_only / F0520)
-fascon build examples/rust_style.rs --emit-strict-fascon   # build/rust_style.strict.fsc
+```sh
+python3 tools/build_iso.py --profile oss-public   # 公開用: 自由に再配布できるものだけ → build/chrox-oss.iso
+python3 tools/build_iso.py --profile personal     # 自分用: 同じ中身 + 自分で置いた追加の資産
 ```
 
-Booting in QEMU needs QEMU and LLVM (clang + ld.lld): `winget install --id SoftwareFreedomConservancy.QEMU -e` and `winget install --id LLVM.LLVM -e` on Windows, `brew install llvm lld qemu` on macOS, `apt install clang lld qemu-system-arm qemu-system-x86` on Debian/Ubuntu.
+- 日本語フォントは Debian / Ubuntu の fonts-noto-cjk パッケージ（SHA-256 固定）から `tools/chrox/mkfont_cjk.py` で作ります。
+  手元に `NotoSansCJK-Regular.ttc` があればそれを使います（`--offline`）。
+- **Windows で**: WSL2（Ubuntu）の中で上のコマンドを使うのがいちばん確実です（`sudo apt install python3 clang lld xorriso`）。
+  Windows に入れた VS Code 拡張の `bin/linux-x64/fascon` を WSL2 から使えます。
+- **BIOS の PC で USB メモリから起動する場合**: Limine の `limine bios-install build/chrox-oss.iso` を一度実行してください（Limine の
+  公式リリースに入っているホスト用の道具です）。UEFI の PC と、CD / ISO としての BIOS 起動には不要です。
 
-## Documentation
+## 試験
 
-- [Specification](docs/SPEC-1.0.md) — type rules, generated C, QEMU runs, benchmark, guarantees and limits
-- [Extensions](docs/SPEC-1.0-EXT.md) — inference, names without `@`, two-pass analysis, bump_arena, port_io, own_alloc, reframing, the strict form, the virtual BIOS
-- [Kernel extensions (Japanese)](docs/SPEC-1.0-KERNEL.ja.md) — steps 1 to 4 are implemented: preemption (`irq`, `critical`, `task_arena`), storage (`#[wire]`, `dma`, virtio-blk), networking (virtio-net) and user space (`user_mem`, `syscall`, `trap`); examples `examples/kernel_preempt.fsc`, `kernel_storage.fsc`, `kernel_net.fsc`, `kernel_user.fsc`
-- [SMP extension of Fascon 1.0 (Japanese)](docs/SPEC-1.0-SMP.ja.md) — `shared arena`, `chan`, `spawn_on`, `par()`; example `examples/smp_kernel.fsc` (QEMU `-smp 4` and the PC)
-- [Universal OS specification](docs/SPEC-1.0-UNIVERSAL.md) ([Japanese, full](docs/SPEC-1.0-UNIVERSAL.ja.md)) — `--target rtos` / `--target generic-os` (64-bit Ids, per-CPU magazines, RCU, PAN/LDTR, PAC/BTI, guard pages, W^X), **fascon-gc** (`gc_arena`, precise GC with type descriptors, F2621–F2625), package safety labels, the standard HAL, `board.toml` real-hardware images (`fascon build --board`, spin table / PSCI / IPI, non-coherent DMA, `bus_addr`), board packages under `boards/`
-- [Integration of multi-core, interrupts, user space and fascon-gc (November 2026)](docs/SPEC-1.0-INTEGRATION.md) — `spawn_on` with `irq` / `task_arena` / `dma_arena` / `syscall` / `trap` (F2614 retired), 4 KiB `user_mem` with demand paging and one address space per task (ASID / CR3), EL0 and ring 3 processes on every core with TOCTOU-free system calls, panic stop on every core (SGI / NMI), fascon-gc roots for temporaries and channel contents, the multi-core x86_64 virtual BIOS, and compile-and-link checks for ARMv7 / MIPS64 / RISC-V64 (`tools/cross_check.py`)
-- [Floats, masked column RMW, GPU offload and the HPC profile](docs/SPEC-1.0-HPC.md) ([Japanese](docs/SPEC-1.0-HPC.ja.md)) — `f32` / `f64` with `#[fast_math]` float True-SoA columns, branch-free masked column updates, `gpu_arena` with `GpuBuf` / `GpuFence` through `fascon_plat_gpu_*`, and `--target hpc` (pinning, NUMA binding, F3901–F3903)
-- [Usage](docs/USAGE-1.0.md) — VS Code commands, CLI, troubleshooting
-- [Benchmark results](bench/RESULTS.md)
-- [Branch-free traversal, cache-line layout, huge pages and columns (November 2026)](docs/PERF-1.0.md)
-
-## Honest limits
-
-The checks cover code written in Fascon. They do not cover hardware faults (a bit flip in RAM), the hand-written C and assembly of the BSP and runtime, or an `mmio` declaration whose address does not match the hardware. Stack depth is not limited. An arena is finite (about 2.1–4.3 billion allocations), and a latched fault stops at the next commit point rather than at the access itself. Files that use only 0.1 features are handled by the bundled 0.1.0 engine (`fascon-core`). The Windows, macOS and Linux arm64 binaries are cross-compiled; runs were checked on Linux x64, QEMU virt (AArch64) and QEMU pc (x86_64, Fascon virtual BIOS). The Windows build was run under Wine and the Linux arm64 build under qemu-user: for all 247 programs of `examples/` and `tests/` in five modes (the default, `--columns mirrored`, `--columns off`, `--nontemporal on`, `--lang ja`) they gave byte-identical C, or the same failure, as the Linux x64 build. The macOS build was not run, and none of the three was run on its own hardware. QEMU TCG has no PCID, so the PCID path of the x86_64 BSP is implemented but was not executed; ARMv7 and MIPS64 were compiled and linked, not run (see section 10 of [SPEC-1.0-INTEGRATION.md](docs/SPEC-1.0-INTEGRATION.md)).
-
-## Building and testing
-
-```text
-cargo build --release                                  # Rust 1.74 or later, no external crates
-python3 tests/run_tests.py target/release/fascon --qemu
+```sh
+python3 tools/build_iso.py --out build/chrox-test.iso --cmdline "chrox.qemu_exit=1 chrox.selftest=1" --timeout 0
+python3 tools/chrox/qemu_run.py --iso build/chrox-test.iso --step wait:CHROX-SELFTEST   # 19 項目の自己診断
+tools/chrox/make_test_disk.sh win.img 4096                      # Windows 風の試験ディスク
+python3 tools/chrox/check_install.py dual before.img win.img build/chrox-oss-public   # インストール後の検査
+python3 tools/chrox/check_audio.py test out.wav 3 48000         # ビットパーフェクトの照合
 ```
 
-License: MIT OR Apache-2.0, at your option (`LICENSE-MIT`, `LICENSE-APACHE`). Pull requests are generally not accepted, and the compiler core is maintained by the author; forks and extensions are welcome (see [CONTRIBUTING.md](CONTRIBUTING.md) for the intent of the project).
+Fascon コンパイラ自体の試験（`tests/run_tests.py`・`tools/compare_c.py`）は Fascon のリポジトリで行います。
 
-Three parts of the release are not built from the sources in this repository and are shipped in compiled or bundled form: `fascon-core` (the 0.1.0 engine, used only for files with 0.1-only syntax), `libmas_runtime.a` (the 0.1.0 runtime libraries under `runtime/<target>/` in the platform archives) and `vscode-extension/out/extension.js` (the 0.1.0 VS Code extension, bundled and minified). `extension.js` contains third-party packages (vscode-languageclient and others); their copyright and license notices are in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
+## ライセンス
+
+Chrox は Apache License 2.0（`LICENSE-APACHE`）、貢献は DCO（`DCO.md`）です。同梱する第三者の部品（Limine = BSD-2-Clause、
+Noto Sans Mono CJK = SIL OFL 1.1、Fascon のランタイム = MIT OR Apache-2.0 など）は `THIRD_PARTY_NOTICES.md` を、暗号と輸出管理に
+ついては `SECURITY.md` を見てください。GPL / LGPL のコードは含みません。
 
 ---
 
-## 日本語
+## English
 
-Fascon は**ライフタイム注釈のない** Rust 風の言語です。メモリ安全性はコンパイル時に検査され、GCC / Clang がよく最適化できる読みやすい C に変換されます。1.0 では、世代タグ付き Id のアリーナ・`own T` のツリー・固定番地の MMIO リージョンが加わり、BIOS なしの AArch64 で小さな GUI カーネルが起動します。
+Chrox is a PC operating system for x86_64 whose kernel and desktop are written in **Fascon 1.0**. It is built as a hybrid
+ISO that boots on both UEFI and legacy BIOS, and each CPU core has a role. It has a desktop that shows and types Japanese,
+networking, audio, and an installer to NVMe that can sit next to Windows.
 
-### 拡張（版は 1.0 のまま）: x86_64 と AArch64 の BIOS・OS・GUI・一般アプリを 1 つの言語で
+> The version name is fixed at **Chrox 1.0**. Everything was checked in QEMU (q35, SeaBIOS / OVMF); nothing has been
+> tried on real hardware yet.
 
-- **型推論**: `let task = create_process(100);` に型注釈は要りません（F0282 の根絶）。
-- **`@` の廃止**: `pcb_table[task].state = 1;` は世代タグで検証する `.get_mut(task)` と同じ式です。古い `@名前` も使えます。
-- **宣言順の自由化**: 2 パス解析（1 周目で名前を登録）。`main` を先頭に、構造体やアリーナを最後に書けます。
-- **bump_arena**: 確保は先頭を進めるだけ、確保した関数のすべての出口で 1 回の格納で一括解放（O(1)）。Id は 64 ビットの世代付きなので、古い Id も検出されます。
-- **port_io**: x86 の I/O ポート空間（MMIO とは別）。`--target x86_64` で `com1 = c;` が `out dx, al`、`--target aarch64` ではコンパイラが MMIO（COM1 → PL011）へ写します。
-- **own_alloc(T)**: 型名を渡す動的確保（ジェネリクスなし）。own の子も 0 で作り、同じブロックに詰めます。
-- **自動リフレーミング**（`#![reframing(rust)]` / `--reframing=rust`）: ふつうの Rust の構文を Fascon へ書き換え、Fascon の規則で検査します。`--emit-strict-fascon` で、型と検証付きのルックアップをすべて書いた「機能安全証明形態」を出力します（もう一度コンパイルすると同じ C）。
-- **仮想 BIOS**: `fascon bios app.fsc` が 1 つのソースから x86_64（リセットベクタ → ロングモード → カーネル）と AArch64（フラッシュ → RAM）の QEMU `-bios` の像を作ります。
-- **速さは同じ**: 既存のプログラムの生成 C は 1.0.0 と同じです（`tools/compare_c.py`）。
+### Highlights
 
-詳しくは [docs/SPEC-1.0-EXT.ja.md](docs/SPEC-1.0-EXT.ja.md) と、例 `gui_dual.fsc`・`bios_dual.fsc`・`rust_style.rs`・`app_wordfreq.fsc`・`own_callbacks.fsc` を見てください。
+- **An OS written in Fascon 1.0**: the kernel, the desktop, the apps and the drivers (network, audio, NVMe) are written in
+  Fascon, a Rust-like language with no lifetime annotations. Memory safety is checked at compile time; there is no
+  `unsafe` and no raw pointer. Data lives in fixed arenas addressed by generation-tagged Ids, so an Id to something already
+  freed cannot be used, and integer overflow is detected. Only the small hardware layer (the BSP) is C and assembly.
+- **One role per core**: core 0 desktop, input, Japanese input, storage and installer; core 1 audio; core 2 networking;
+  cores 3 and up parallel computing. Cores meet only through channels and protected shared arenas, and the compiler's
+  multi-core checks stop unprotected access.
+- **Japanese**: Noto Sans Mono CJK text and kana-kanji input with an SKK-format dictionary; the desktop language switches
+  between English and Japanese.
+- **Secure defaults**: the firewall is on by default (unsolicited inbound traffic is dropped), there is no JavaScript
+  engine, and HTTPS without TLS is refused. Changes that weaken security need administrator permission.
+- **A non-destructive installer**: it writes only into unallocated space on a disk with Windows or Linux and never touches
+  existing partitions or existing ESP files; a write fence in the driver keeps every write inside the allowed range.
 
-### ライフタイムなしで安全な理由
+### New in this version
 
-1. **参照は第二級。** 引数と `if let` / `match` の束縛にしか現れず保存できないので、作ったブロックの中で必ず死にます（F0515）。
-2. **Id はアリーナで色分け。** `Id<@file>` は `@process` に使えません（F2101）。`type FileId<@a: File>` は要素型も照合します（F2102）。
-3. **世代タグ。** Id は [世代 32−K | 添字 K] で、K はアリーナの容量から決まります（65,536 スロットなら 16 | 16、64 スロットなら 26 | 6）。どのアリーナも約 21〜43 億回の確保まで使えます。スロットを解放すると世代が進むので、古い Id は他人のデータではなく `None` になります（ABA なし）。使い切ったスロットは一周させずに引退させます。
-4. **証明できない Id でも分岐しない。** 添字は 2^K + 1 スロットの表へのマスクなので、どんな Id も表の外を指せません。証明できない Id での読み出しはラッチを立てるだけ、書き込みは番兵スロットへ逸れ、次のコミット点（呼び出し・出力・戻りの直前）でメモリを壊さずに止まります。
+Added in December 2026 (the version name stays 1.0):
 
-コンパイル時に証明できた検査は C から消え、残りも分岐しません。例のカーネルでは世代検査 50 か所のうち 9 か所が証明で消え、34 か所は分岐なし、残る 7 か所はソース自身が分岐する `Option` のルックアップです。`for id in @task { total += @task[id].vruntime; }` は表を一直線に走査する展開済みのループになり（`examples/vruntime_scan.fsc`）、VRAM の壁紙ループは生ポインタで手書きしたループと同じ NEON のコードになります。
+| Feature | What it does |
+| --- | --- |
+| Shortcut settings | 16 actions whose keys you change in Settings (press Change, then the keys) or with the `keys` command. Keys the apps or the IME use, keys without a modifier and keys another action has are refused. The Super key is supported (a lone tap opens the start menu) |
+| Window maximize | Maximize and restore from the title-bar button, a double click or Super+Up; Super+Left / Right and dragging to a screen edge snap to a half. Dragging a maximized window restores it; the terminal re-wraps its text to the current width |
+| App removal | The text editor and the installer can be removed and restored (administrator permission); the browser and the system apps cannot |
+| System customization | UI language, accent colour (6), wallpaper (6), icons, 12 / 24-hour clock, pointer speed and double-click interval, built on protected permissions: weakening changes need administrator permission (a PIN or a confirmation code). Settings are kept on the installed disk |
 
-**2026-11 の改修（版は 1.0.0 のまま）。** 表の走査は、スロットごとに分岐しなくなりました。一般の `for id in @a` は生存ビットマップを 64 スロットの 1 語ずつ読み、次の生存スロットを ctz（x86-64 は TZCNT、AArch64 は RBIT + CLZ）で求めます。条件付きの個数・条件付きの総和・最小 / 最大とその Id は分岐のないマスク付きの走査になり、コミット点は回数の決まったループの外へ出ます。アリーナの表は管理情報を専用の 128 バイトのブロックに置き、`#[repr(align(N))]` で構造体の整列を指定できます。アリーナは 2 MiB 境界のセクションに置かれます。BSP では 1 GiB ブロック 1 枚か、連続ビット付きの 2 MiB ブロックで覆い、Linux の PC では `madvise(MADV_HUGEPAGE)` を掛けます。関数の外へ出ない `own` は、スタックと同じ動きのフレームリージョンに置きます。ベンチマークでは、素の走査が 1 タスク 0.74 / 0.71 → 0.63 / 0.57 ns（GCC / clang、2.1 GHz）になりました。詳しくは [docs/PERF-1.0.ja.md](docs/PERF-1.0.ja.md) にあります。
+The self-test grew from 12 to 19 items: 19 / 19 in QEMU.
 
-**列（版は同じ）。** `for id in @a` の集計は、32 バイトのスロットではなく、その集計が読む値だけを並べた列を読むようになりました。総和と条件付き総和は 1 タスク 8 か 4 バイト、条件付きの個数は 1 ビット、最小 / 最大の選択は 8 バイトの鍵です。列はコンパイラが足し、書き込みのたび（alloc・free・Id での書き込み・`get_mut` の借用やスロットの中の場所を束縛した `match` / `if let` の終わり・`&mut` を渡した呼び出し）に同期させます。`@a.get(id)` は今までどおりスロットへのポインタを返します。ベンチマークでは素の総和が 0.45〜0.54 → 0.10〜0.21 ns、pick_next が 0.49〜0.63 → 0.07〜0.21 ns になり、どのビルドでも 1 タスク 1 クロック未満です（3.85 GHz）。列が読むフィールドを書くループはその分を払います。`--columns off` で前の表に戻ります。詳しくは [docs/PERF-1.0.ja.md](docs/PERF-1.0.ja.md) のフェーズ 4 にあります。
+### Status
 
-**完全列化（True SoA、版は同じ）。** 条件を満たすフィールドはスロットから外れ、列が唯一の正本になったので、そのフィールドへの書き込みはストア 1 回です（`--columns mirrored` で以前の写しの列）。1 台の KVM のホストで手書きの C（AoS）と比べると: 全タスクの一括更新と上書きが、6 万タスクで C の 0.44〜0.86 倍、400 万タスクで 0.10〜0.24 倍の時間（以前は 3.1〜3.5 倍と 1.4〜2.3 倍）、実行可能なタスクだけの書き込みが GCC で 0.97〜1.11 倍・clang で 1.22〜1.90 倍、読み出しは 6 万タスクで 1 タスク 1 クロック未満のまま、400 万タスクではメモリ帯域の上限で流れます。大きな一括上書きは非時間的ストアです（`--nontemporal auto|on|off`）。詳しくは [docs/PERF-1.0.ja.md](docs/PERF-1.0.ja.md) のフェーズ 5 にあります。
+- ✅ Boot (UEFI and BIOS from CD / ISO), CPU features, PAT write-combining framebuffer, NX / SMEP / SMAP / PCID, SMP up to
+  64 cores through the ACPI MADT (INIT-SIPI-SIPI, x2APIC), MSI / MSI-X, `chrox.cores=N`, `chrox.safe=1`.
+- ✅ Desktop with windows (maximize, snap, restore), taskbar, start menu and tray clock; Japanese text and kana-kanji input.
+- ✅ Customization, app removal and permission protection as described above; settings kept on the Chrox data partition.
+- ✅ Networking: Intel e1000 / e1000e, ARP, IPv4, ICMP, UDP, DHCP, DNS, TCP (HTTP/1.1 client), a stateful firewall at the NIC.
+- ✅ Audio: Intel HD Audio; bit-perfect output (a WAV capture matched 144,000 frames exactly) and 3D output (Brown-Duda
+  structural HRTF in f64 with TPDF dither; ±12 dB and ±0.65 ms between the ears measured).
+- ✅ Storage: NVMe, GPT (primary and backup checked by CRC32), FAT32 read and write with long names.
+- ✅ Installer: (1) non-destructive dual boot, (2) whole disk (erase); a UEFI boot entry "Chrox 1.0". Both were checked
+  byte for byte on disk images and booted from the disk afterwards.
+- ⚠️ Browser: tabs, http:// pages as text with headings, lists and links, [JS: OFF] per tab; no CSS or images.
+- ❌ Not implemented: TLS 1.3 / PQC (`https://` is refused), a JavaScript engine (QuickJS is not bundled), video, GPU
+  drivers (the firmware framebuffer is used), Wi-Fi and Bluetooth, USB (xHCI), AHCI / SATA, IOMMU, Wine, the Windows
+  installer `.exe`.
 
-**修正（版は同じ）。** コピーできない場所の値全体を `match` / `if let` で束縛すると（構造体: `match @w[id].p { q => .. }`・要素まるごと・ローカル・参照の先のフィールド・static、配列、`Option<own T>` の全体）、検査は通るのに壊れた C が出ていました（コンパイルできないか、`Option<own T>` ではヒープを壊す）。この束縛は仕様どおり場所への参照になり、参照を通して配列全体を値として使う書き方（`a: &[T; N]` の `let h = a;`・`*a = b`）も配列全体を写すようになりました。own の場所の束縛を通した own の差し替えはエラー F0507 になります（元の場所へ代入してください）。ほかのプログラムの C は以前と同じです。詳しくは [vscode-extension/CHANGELOG.md](vscode-extension/CHANGELOG.md) にあります。
+On real hardware: keyboard and mouse are PS/2 (i8042) only; USB keyboards work only when the firmware emulates PS/2. The
+only network cards are e1000 / e1000e and the only disks NVMe.
 
-**own フィールドとコールバック（版は同じ）。** 構造体のフィールドに、どんな値の型でも所有権付きポインタとして持てるようになり、関数は関数ポインタを受け取れます。
+### Try it
 
-```rust
-struct MyContext { buffer: own i32, size: i32 }   // C では int32_t *。構造体と一緒に解放される
-fn grow(c: &mut MyContext) { *c.buffer += c.size; } // 構造体でない own の中身は `*` で読み書きする
-fn for_each(a: &mut [i32; 4], f: fn(&mut i32)) { for i in 0..4 { f(&mut a[i]); } }
+1. Get `chrox-oss.iso` and `chrox-oss.iso.sha256` from the Releases if they are published there, or build the ISO (below).
+2. Check it: `sha256sum -c chrox-oss.iso.sha256` (Linux / WSL) or `Get-FileHash .\chrox-oss.iso -Algorithm SHA256`
+   (PowerShell; compare with the value in the `.sha256` file, ignoring letter case).
+3. Run it in QEMU:
+
+   ```sh
+   qemu-system-x86_64 -M q35 -cpu max -m 2G -smp 4 -cdrom chrox-oss.iso \
+     -nic user,model=e1000 -device intel-hda -device hda-output
+   ```
+
+   Add OVMF for UEFI, or an NVMe disk (`-drive file=disk.img,if=none,id=d0 -device nvme,serial=1,drive=d0`) to try the
+   installer.
+4. For a real PC, write the ISO to a USB stick with Rufus (DD mode), balenaEtcher or `dd`.
+
+### Keys and commands
+
+| Task | Keys / commands |
+| --- | --- |
+| Open apps | desktop icons, the start menu (Super), Ctrl+Alt+T / M / E / F / B / S / N (Terminal, Monitor, Editor, Files, Browser, Settings, Network) |
+| Windows | title-bar button or double click (maximize / restore), Super+Up / Down / Left / Right, Super+D, Alt+Tab, Alt+F4, drag to a screen edge, `win max` |
+| Japanese input | Hankaku/Zenkaku; on a US layout Alt+` or Ctrl+Space (`kbd us` / `kbd jis` change the layout) |
+| Shortcuts | Settings > Shortcuts (Change, then press the keys), `keys`, `keys set maximize super+up`, `keys reset all` |
+| Appearance | Settings > Appearance, `theme lang ja`, `theme accent teal`, `theme wallpaper ocean`, `theme clock 12` |
+| Apps | Settings > Apps, `apps`, `apps remove editor`, `apps restore editor` |
+| Administrator | Settings > Security, `admin`, `admin unlock`, `admin pin`, `admin lock` (Super+L), `admin log`, `config save` |
+| Network | `net`, `dhcp`, `ping 10.0.2.2 3`, `dns example.com`, `http example.com /`, `fw`, `fw allow 8080` |
+| Audio | `audio`, `audio tone 440 2`, `audio test 3`, `audio 3d 8`, `audio mode bitperfect` / `audio mode 3d` |
+| Disk | `disk`, `install`, `install dualboot yes`, `install clean ERASE` |
+| Other | `help`, `cpu`, `pci`, `hpc bench`, `selftest`, `shutdown` |
+
+### Customization and protected settings
+
+Settings (Ctrl+Alt+S) has five pages: General, Appearance, Shortcuts, Apps and Security. Anyone may change the
+appearance, the pointer, the keyboard layout and the shortcuts, and anything that strengthens security (firewall on,
+closing a port, ignoring ping). Administrator permission is needed to turn the firewall off, allow an inbound port,
+answer ping, remove or restore apps, change the PIN or the auto-lock, reset the settings, and to run the installer once a
+PIN is set. Permission comes only from a prompt the kernel draws on top of everything, which only the keyboard and mouse
+can answer: the PIN (stored only as a salted SHA-256 digest of 4096 rounds, compared in constant time; 5 wrong answers
+start a lock-out from 30 s up to 15 min that survives a restart) or, without a PIN, a 4-digit code shown on the screen.
+Administrator mode ends after the auto-lock time (Super+L ends it at once), and every grant, denial and protected change
+is logged. Never changed by customization: NX / SMEP / SMAP, dropping malformed frames, the installer write fence, no
+JavaScript engine, no HTTPS without TLS. Settings are written as CRC32-checked A / B records inside the reserved first MiB
+of the Chrox data partition, fenced to that 4 KiB; a live session keeps them in RAM only. Firewall exceptions and
+administrator mode are never stored: every boot starts with the secure defaults. Apps are built into the kernel, so
+removing one hides it from the desktop, the menu, `open` and the shortcuts and stops it from starting; it can be restored
+at any time.
+
+### Install
+
+`install` shows the plan. `install dualboot yes` installs next to Windows / Linux without touching them (make room first
+with Windows Disk Management, "Shrink Volume"; with BitLocker, keep the recovery key first). `install clean ERASE` uses
+the whole disk. The Installer app offers the same two modes (the erase button has to be pressed twice within 6 seconds).
+NVMe disks only; dual boot needs UEFI, GPT and a FAT32 ESP.
+
+### How it works
+
+Limine boots the C / assembly BSP (`bsp/pc-x86_64-limine`: page tables, ACPI, SMP, PCI, interrupts, framebuffer) through
+Multiboot2; only integers, booleans and Ids cross into the Fascon kernel (`chrox/kernel/*.fsc`, joined in name order into
+one program; see the file table in the Japanese section). `tools/build_iso.py` runs Fascon → C → clang → ld.lld → xorriso;
+the font atlas, the SKK dictionary, the kernel itself, the Limine UEFI program and the license texts are passed as boot
+modules that the kernel reads in place. The design and verification record is in
+[docs/CHROX-1.0.ja.md](docs/CHROX-1.0.ja.md) (English summary at the end).
+
+### Build
+
+Needs Python 3, clang and ld.lld, xorriso and the Fascon 1.0 compiler: the `fascon` inside the Fascon VS Code extension
+(`fascon-1.0.0.vsix`, from the releases of the [Fascon repository](https://github.com/super-clutch/Fascon-programming-language)).
+`tools/build_iso.py` finds it when the extension is installed (from WSL2 it also finds the Linux binary of an extension
+installed on Windows); otherwise pass `--fascon <path>` or set `FASCON`. On Windows use WSL2 (Ubuntu).
+
+```sh
+python3 tools/build_iso.py --profile oss-public   # build/chrox-oss.iso (only freely redistributable parts)
+python3 tools/build_iso.py --profile personal     # build/chrox-personal.iso (personal use)
+python3 tools/build_iso.py --out build/chrox-test.iso --cmdline "chrox.qemu_exit=1 chrox.selftest=1" --timeout 0
+python3 tools/chrox/qemu_run.py --iso build/chrox-test.iso --step wait:CHROX-SELFTEST   # the 19-item self-test
 ```
 
-own フィールドを持つ構造体は移動専用で、移動・スコープの終わり・上書き・`drop`・アリーナの free で中の own も解放されます（`fsc_drop_MyContext` → `fascon_own_free`）。F0382 / F0507 により、移動後の使用と二重解放は書けません。参照を受け取るコールバックは *stack_only* でなければならず、参照を通して読み書きし、さらに渡すのはよいのですが、アリーナ・static・呼び出し元の場所・own へ保存する、値渡しの引数へ移す、返すと **F0520 — 参照のエスケープ制約違反** になり、高階関数の呼び出しから逃げ先までの根本原因タイムラインが示されます。関数ポインタを通した呼び出しは、そこへ渡されうる関数の効果の和を持つので、呼び出し元が貸しているアリーナのスロットを解放しうるコールバックは F2502 で名指しされます。詳しくは [docs/SPEC-1.0-EXT.ja.md](docs/SPEC-1.0-EXT.ja.md) の 10 章と `examples/own_callbacks.fsc` にあります。既存のプログラムの C は以前と同じです。
+To boot a USB stick on a legacy-BIOS PC, run Limine's own `limine bios-install` on the ISO once (not needed for UEFI).
 
-**fascon-gc とローカルの own（版は同じ）。** ローカル・値渡しの仮引数・一時値・戻り値の入れ物の `own T`・`Option<own T>`・own フィールドを持つ構造体・その配列の中に置いた gc_arena の Id も、`gc_collect` の根になりました（以前は回収されて `None` に戻っていました）。移動・解放・上書き・`.take()` は記憶域が消える前に C の変数を NULL / 0 にし、一時値は受け取る呼び出し・リテラルへ渡す直前に根から外れ、`#[on_drop]` は値が根のまま走ります。gc_arena を使わないプログラムの C は変わりません。詳しくは [docs/SPEC-1.0-UNIVERSAL.ja.md](docs/SPEC-1.0-UNIVERSAL.ja.md) の 5.3.1 と `tests/ok/gc_local_own_roots.fsc` にあります。
+### License
 
-### はじめかた
-
-ダウンロード: [Releases → v1.0.0](https://github.com/super-clutch/Fascon-programming-language/releases/tag/v1.0.0) に `fascon-1.0.0.vsix`（VS Code、全 OS 用）、Windows・Linux・macOS 用のコマンドラインのアーカイブ、`SHA256SUMS.txt` があります。リリースのページには日本語と英語の手順も書いてあります。
-
-- **VS Code:** `fascon-1.0.0.vsix` を入れ（拡張機能 →「…」→ VSIX からのインストール）、「Fascon: バージョンと必要なツールを確認」→「Fascon: 1.0 の例を開く（カーネル・GUI・両アーキテクチャ・BIOS・Rust 風・アプリ・コールバック）」→「Fascon: QEMU で起動（ターゲットは設定に従う。portable = BIOS なし AArch64）」。
-- **コマンド:** 上の英語版と同じです。QEMU での起動には QEMU と LLVM（clang + ld.lld）が要ります。
-
-### 資料
-
-- [仕様書](docs/SPEC-1.0.ja.md) — 型規則・生成 C・QEMU での実行・ベンチマーク・保証と限界
-- [拡張仕様書](docs/SPEC-1.0-EXT.ja.md) — 型推論・@ なし・2 パス・bump_arena・port_io・own_alloc・リフレーミング・厳格形・仮想 BIOS
-- [カーネル拡張 設計仕様書](docs/SPEC-1.0-KERNEL.ja.md) — Step 1〜4 を実装済み: プリエンプション（`irq`・`critical`・`task_arena`）、ストレージ（`#[wire]`・`dma`・virtio-blk）、ネットワーク（virtio-net）、ユーザー空間（`user_mem`・`syscall`・`trap`）。例は `examples/kernel_preempt.fsc`・`kernel_storage.fsc`・`kernel_net.fsc`・`kernel_user.fsc`
-- [SMP 拡張（Fascon 1.0）](docs/SPEC-1.0-SMP.ja.md) — `shared arena`・`chan`・`spawn_on`・`par()`。例は `examples/smp_kernel.fsc`（QEMU の `-smp 4` と PC）
-- [ユニバーサル OS 仕様](docs/SPEC-1.0-UNIVERSAL.ja.md) — `--target rtos` / `--target generic-os`（64 ビット Id・Per-CPU マガジン・RCU・PAN/LDTR・PAC/BTI・守りページ・W^X）、**fascon-gc**（`gc_arena`・型記述子による正確な GC・F2621〜F2625）、パッケージの安全性のラベル、標準 HAL、board.toml による実機の像（`fascon build --board`・スピンテーブル / PSCI / IPI・非一貫 DMA・`bus_addr`）、`boards/` のボードのパッケージ
-- [使い方](docs/USAGE-1.0.ja.md) — VS Code のコマンド・CLI・困ったとき
-- [ベンチマークの結果](bench/RESULTS.md)
-- [分岐のない走査・キャッシュラインの配置・大きなページ・列（2026-11）](docs/PERF-1.0.ja.md)
-- [マルチコア・割り込み・ユーザー空間・fascon-gc の統合（2026-11）](docs/SPEC-1.0-INTEGRATION.ja.md) — `spawn_on` と `irq`・`task_arena`・`dma_arena`・`syscall`・`trap` の併用（F2614 は廃止）、4 KiB の `user_mem` と要求時ページング・タスクごとのアドレス空間（ASID / CR3）、全コアの EL0 / Ring 3 のプロセスと TOCTOU なしのシステムコール、パニック時の全コア停止（SGI / NMI）、fascon-gc の一時値とチャネルの中の根、マルチコアになった x86_64 の仮想 BIOS、ARMv7・MIPS64・RISC-V64 の翻訳とリンクの検査（`tools/cross_check.py`）
-
-### 正直な限界
-
-検査の対象は Fascon で書いたコードです。ハードウェアの故障（RAM のビット反転）、BSP とランタイムの手書きの C・アセンブリ、実機と食い違う `mmio` 宣言は対象外です。スタックの深さは制限していません。アリーナは有限（約 21〜43 億回の確保まで）で、ラッチで受けたフォールトはアクセスの場所ではなく次のコミット点で止まります。0.1 だけの機能を使うファイルは同梱の 0.1.0 エンジン（`fascon-core`）が処理します。Windows・macOS・Linux arm64 版はクロスビルドで、実行を確かめたのは Linux x64・QEMU virt（AArch64）・QEMU pc（x86_64、Fascon の仮想 BIOS）です。Windows 版は Wine で、Linux arm64 版は qemu-user で動かし、`examples/` と `tests/` の 247 本を 5 つのモード（既定・`--columns mirrored`・`--columns off`・`--nontemporal on`・`--lang ja`）で翻訳して、Linux x64 版と 1 バイトも違わない C（または同じ失敗）になることを確かめました。macOS 版は動かしておらず、3 つともそれぞれの実機では動かしていません。QEMU の TCG には PCID が無いので、x86_64 の BSP の PCID の道は実装してありますが動かしていません。ARMv7・MIPS64 は翻訳とリンクまでで、実行はしていません（[SPEC-1.0-INTEGRATION.ja.md](docs/SPEC-1.0-INTEGRATION.ja.md) の 10 節）。
-
-ライセンス: MIT OR Apache-2.0（どちらか好きな方。`LICENSE-MIT`・`LICENSE-APACHE`）。プルリクエストは原則として受け付けず、コンパイラの中核は作者が保守します。フォークと拡張は歓迎します（趣旨は [CONTRIBUTING.md](CONTRIBUTING.md)）。
-
-配布物のうち次の 3 つは、このリポジトリのソースからはビルドされず、コンパイル済みのバイナリ・バンドルとして同梱しています: `fascon-core`（0.1.0 のエンジン。0.1 だけの構文を使うファイルにだけ使います）、`libmas_runtime.a`（各プラットフォームのアーカイブの `runtime/<ターゲット>/` にある 0.1.0 のランタイムライブラリ）、`vscode-extension/out/extension.js`（0.1.0 の VS Code 拡張機能をバンドル・圧縮したもの）。`extension.js` には第三者のパッケージ（vscode-languageclient など）が含まれており、その著作権表示とライセンス文は [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) にあります。
+Apache License 2.0 (`LICENSE-APACHE`) with DCO sign-off (`DCO.md`). Third-party parts (Limine BSD-2-Clause, Noto Sans Mono
+CJK SIL OFL 1.1, the Fascon runtime MIT OR Apache-2.0, ...) are listed in `THIRD_PARTY_NOTICES.md`; cryptography and export
+control in `SECURITY.md`. No GPL / LGPL code is included.
