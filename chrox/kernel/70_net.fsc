@@ -1,0 +1,1955 @@
+// ───────────── 70_net.fsc — Chrox 1.0: networking on core 2 (e1000 / e1000e, IPv4, firewall) ─────────────
+// SPDX-License-Identifier: Apache-2.0
+//
+// examples/kernel_net.fsc（virtio-net、AArch64）の考え方を PC の Intel e1000 / e1000e（82540EM・82545EM・82574L）へ広げたもの:
+//   - レジスタは bind_mmio（BSP が PCI の BAR を装置の窓として登録したものだけ結べる）
+//   - 記述子のリングと受信・送信のバッファは dma（デバイスと共有。読み書きはすべて volatile）
+//   - 受信した長さ・回線の長さ・デバイスが返す値は信頼しない: 受信バッファはまずローカルへ写し（TOCTOU なし）、
+//     #[wire(be)] のビューと止まらない算術（min・saturating_sub・wrapping_add）だけを通す
+//   - ファイアウォールは、受信した直後・どのプロトコル処理よりも前に、すべてのフレームを検査する（NIC の入口に直結）。
+//     送った通信の接続表（arena conns）にあるもの・許可したポート・自分の DHCP / ping の答え以外の着信は捨てる
+// This extends examples/kernel_net.fsc (virtio-net on AArch64) to Intel e1000 / e1000e on PCs: registers through
+// bind_mmio (only PCI BARs the BSP registered as device windows can be bound), descriptor rings and buffers in dma memory,
+// nothing the device or the wire says is trusted (frames are copied out first, then read through #[wire(be)] views and
+// non-stopping arithmetic), and the firewall checks every frame right after reception, before any protocol code: inbound
+// traffic passes only when it matches the connection table of what we sent, an allowed port, or our own DHCP / ping.
+
+const NET_DHCP: u32 = 1;
+const NET_PING: u32 = 2;
+const NET_DNS: u32 = 3;
+const NET_HTTP: u32 = 4;
+
+const ETH_ARP: u16 = 0x0806;
+const ETH_IP: u16 = 0x0800;
+const P_ICMP: u8 = 1;
+const P_TCP: u8 = 6;
+const P_UDP: u8 = 17;
+
+// ───── 回線の形 / wire formats ─────
+#[wire(le)] struct RxDesc { addr: u64, len: u16, csum: u16, status: u8, errors: u8, special: u16 }
+#[wire(le)] struct TxDesc { addr: u64, len: u16, cso: u8, cmd: u8, status: u8, css: u8, special: u16 }
+#[wire(be)] struct Eth { dst: [u8; 6], src: [u8; 6], kind: u16 }
+#[wire(be)] struct Arp { htype: u16, ptype: u16, hlen: u8, plen: u8, op: u16, sha: [u8; 6], spa: u32, tha: [u8; 6], tpa: u32 }
+#[wire(be)] struct Ipv4 { vihl: u8, tos: u8, len: u16, id: u16, frag: u16, ttl: u8, proto: u8, csum: u16, src: u32, dst: u32 }
+#[wire(be)] struct Icmp { kind: u8, code: u8, csum: u16, id: u16, seq: u16 }
+#[wire(be)] struct Udp { sport: u16, dport: u16, len: u16, csum: u16 }
+#[wire(be)] struct Tcp { sport: u16, dport: u16, seq: u32, ack: u32, off: u8, flags: u8, win: u16, csum: u16, urg: u16 }
+#[wire(be)] struct Dhcp { op: u8, htype: u8, hlen: u8, hops: u8, xid: u32, secs: u16, flags: u16, ciaddr: u32, yiaddr: u32,
+                          siaddr: u32, giaddr: u32, chaddr: [u8; 16], sname: [u8; 64], file: [u8; 128], cookie: u32 }
+#[wire(be)] struct DnsHdr { id: u16, flags: u16, qd: u16, an: u16, ns: u16, ar: u16 }
+
+// ───── e1000 のレジスタ（BAR0 の 128 KiB） / e1000 registers (128 KiB of BAR0) ─────
+struct E1kRegs { r: [u32; 32768] }
+const E_CTRL: u32 = 0x0000;
+const E_STATUS: u32 = 0x0008;
+const E_EERD: u32 = 0x0014;
+const E_IMC: u32 = 0x00d8;
+const E_RCTL: u32 = 0x0100;
+const E_TCTL: u32 = 0x0400;
+const E_TIPG: u32 = 0x0410;
+const E_RDBAL: u32 = 0x2800;
+const E_RDBAH: u32 = 0x2804;
+const E_RDLEN: u32 = 0x2808;
+const E_RDH: u32 = 0x2810;
+const E_RDT: u32 = 0x2818;
+const E_TDBAL: u32 = 0x3800;
+const E_TDBAH: u32 = 0x3804;
+const E_TDLEN: u32 = 0x3808;
+const E_TDH: u32 = 0x3810;
+const E_TDT: u32 = 0x3818;
+const E_MTA: u32 = 0x5200;
+const E_RAL: u32 = 0x5400;
+const E_RAH: u32 = 0x5404;
+const NRX: u32 = 32;
+const NTX: u32 = 32;
+
+dma rxd: [RxDesc; 32];
+dma txd: [TxDesc; 32];
+dma rxb: [u8; 65536];
+dma txb: [u8; 65536];
+
+// ───── 共有の状態（コア 2 が書き、コア 0 が読む: critical） / shared state (core 2 writes, core 0 reads: critical) ─────
+struct NetState { nic: bool, model: u32, devid: u32, mac: [u8; 6], ip: u32, mask: u32, gw: u32, dns: u32, link: bool,
+                  rx: u64, tx: u64, rxb: u64, txb: u64, fw: bool, pass: u64, drop: u64, drop_unsol: u64, drop_bad: u64,
+                  drop_ping: u64, conns: u32, allow: [u16; 8], nallow: u32, ping_in: bool, dhcp: u32, lease: u32, up_since: u64 }
+shared arena nets: NetState[1];
+
+// ───── 要求と答え（チャネル） / requests and answers (channels) ─────
+struct NetReq { kind: u32, term: Option<Id<terms>>, tab: Option<Id<tabs>>, ip: u32, port: u32, n: u64, buf: [u8; 128], blen: u32 }
+chan netq: own NetReq[16];
+struct NetAns { term: Option<Id<terms>>, tab: Option<Id<tabs>>, text: [u8; 200], len: u32, done: bool, toast: bool, raw: bool }
+chan neta: own NetAns[64];
+
+// ───── コア 2 だけの状態 / state of core 2 only ─────
+struct NetPriv { bar: u64, rx_next: u32, tx_next: u32, xid: u32, dhcp_t: u64, dhcp_tries: u32, offer: u32, server: u32,
+                 dterm: Option<Id<terms>>,
+                 ping_ip: u32, ping_seq: u16, ping_left: u64, ping_t: u64, ping_ok: u32, ping_sent: u32, pterm: Option<Id<terms>>,
+                 ping_active: bool, ping_wait: bool,
+                 dns_id: u16, dns_t: u64, dns_tries: u32, dns_name: [u8; 128], dns_len: u32, dns_term: Option<Id<terms>>, dns_tab: Option<Id<tabs>>,
+                 dns_for_http: bool, dns_port: u16,
+                 tcp_state: u32, tcp_lport: u16, tcp_ip: u32, tcp_port: u16, snd_nxt: u32, rcv_nxt: u32, tcp_t: u64, tcp_tries: u32,
+                 req: [u8; 512], req_len: u32, got: u64, hterm: Option<Id<terms>>, htab: Option<Id<tabs>>, eport: u16, ipid: u16 }
+shared arena npriv: NetPriv[1];
+
+struct ArpEnt { ip: u32, mac: [u8; 6], t: u64 }
+shared arena arpt: ArpEnt[16];
+
+// 接続表（送った通信だけが答えを通す） / the connection table (only traffic we sent lets its answers in)
+struct Conn { proto: u8, lport: u16, rip: u32, rport: u16, last: u64, hits: u64 }
+shared arena conns: Conn[256];
+
+fn net_state_init() {
+    nets.alloc(NetState { nic: false, model: 0, devid: 0, mac: [0; 6], ip: 0, mask: 0, gw: 0, dns: 0, link: false,
+                          rx: 0, tx: 0, rxb: 0, txb: 0, fw: true, pass: 0, drop: 0, drop_unsol: 0, drop_bad: 0, drop_ping: 0,
+                          conns: 0, allow: [0; 8], nallow: 0, ping_in: true, dhcp: 0, lease: 0, up_since: 0 });
+}
+
+// ───── e1000 ─────
+fn e1k_rd(bar: u64, off: u32) -> u32 {
+    let r = bind_mmio(E1kRegs, bar);
+    r.r[(off >> 2) as usize]
+}
+
+fn e1k_wr(bar: u64, off: u32, v: u32) {
+    let r = bind_mmio(E1kRegs, bar);
+    r.r[(off >> 2) as usize] = v;
+}
+
+// 対応する e1000 系の機能を探す（PCI の Id、なければ 0xffff_ffff） / find a supported e1000-family function
+fn e1k_find() -> u32 {
+    let ids: [u32; 6] = [0x100e, 0x100f, 0x10d3, 0x1004, 0x10f5, 0x1026];
+    for k in 0..6 {
+        let i = chrox_pci_find_id(0x8086, ids[k], 0);
+        if i != 0xffff_ffff { return i; }
+    }
+    0xffff_ffff
+}
+
+fn nic_init() -> bool {
+    let pi = e1k_find();
+    if pi == 0xffff_ffff {
+        // e1000 以外の NIC があれば名前だけ知らせる / report other NICs by class only
+        let other = chrox_pci_find(2, 0, 0xff, 0);
+        critical {
+            for n in nets {
+                nets[n].model = if other != 0xffff_ffff { 9 } else { 0 };
+                nets[n].devid = if other != 0xffff_ffff { chrox_pci_id(other) } else { 0 };
+            }
+        }
+        return false;
+    }
+    let bar = chrox_pci_bar(pi, 0);
+    if bar == 0 || chrox_pci_bar_size(pi, 0) < 0x20000 { return false; }
+    chrox_pci_enable(pi);
+    e1k_wr(bar, E_IMC, 0xffff_ffff);
+    e1k_wr(bar, E_CTRL, e1k_rd(bar, E_CTRL) | (1 << 26));
+    let t0 = timer_now();
+    while (e1k_rd(bar, E_CTRL) & (1 << 26)) != 0 && timer_now() - t0 < ms(50) { cpu_relax(); }
+    e1k_wr(bar, E_IMC, 0xffff_ffff);
+    let ctrl = (e1k_rd(bar, E_CTRL) | (1 << 6) | (1 << 5)) & !((1 << 3) | (1 << 7) | (1 << 31));
+    e1k_wr(bar, E_CTRL, ctrl);
+    // MAC: RAL0 / RAH0（なければ EEPROM の語 0〜2） / MAC from RAL0 / RAH0, else EEPROM words 0-2
+    let mut mac: [u8; 6] = [0; 6];
+    let ral = e1k_rd(bar, E_RAL);
+    let rah = e1k_rd(bar, E_RAH);
+    if ral != 0 {
+        mac[0] = (ral & 255) as u8;
+        mac[1] = ((ral >> 8) & 255) as u8;
+        mac[2] = ((ral >> 16) & 255) as u8;
+        mac[3] = ((ral >> 24) & 255) as u8;
+        mac[4] = (rah & 255) as u8;
+        mac[5] = ((rah >> 8) & 255) as u8;
+    } else {
+        for w in 0..3 {
+            e1k_wr(bar, E_EERD, 1 | ((w as u32) << 8));
+            let mut v: u32 = 0;
+            let t1 = timer_now();
+            while timer_now() - t1 < ms(10) {
+                v = e1k_rd(bar, E_EERD);
+                if (v & 0x10) != 0 { break; }
+            }
+            mac[w * 2] = ((v >> 16) & 255) as u8;
+            mac[w * 2 + 1] = ((v >> 24) & 255) as u8;
+        }
+        let lo = (mac[0] as u32) | ((mac[1] as u32) << 8) | ((mac[2] as u32) << 16) | ((mac[3] as u32) << 24);
+        let hi = (mac[4] as u32) | ((mac[5] as u32) << 8) | (1 << 31);
+        e1k_wr(bar, E_RAL, lo);
+        e1k_wr(bar, E_RAH, hi);
+    }
+    for k in 0..128 { e1k_wr(bar, E_MTA + (k as u32) * 4, 0); }
+    // 受信のリング / the receive ring
+    let rbase = rxb.phys();
+    for i in 0..NRX {
+        rxd[i as usize].addr = rbase + (i as u64) * 2048;
+        rxd[i as usize].status = 0;
+    }
+    let rd = rxd.phys();
+    e1k_wr(bar, E_RDBAL, (rd & 0xffff_ffff) as u32);
+    e1k_wr(bar, E_RDBAH, (rd >> 32) as u32);
+    e1k_wr(bar, E_RDLEN, NRX * 16);
+    e1k_wr(bar, E_RDH, 0);
+    e1k_wr(bar, E_RDT, NRX - 1);
+    e1k_wr(bar, E_RCTL, (1 << 1) | (1 << 15) | (1 << 26));
+    // 送信のリング / the transmit ring
+    for i in 0..NTX {
+        txd[i as usize].addr = txb.phys() + (i as u64) * 2048;
+        txd[i as usize].status = 1;
+        txd[i as usize].cmd = 0;
+    }
+    let td = txd.phys();
+    e1k_wr(bar, E_TDBAL, (td & 0xffff_ffff) as u32);
+    e1k_wr(bar, E_TDBAH, (td >> 32) as u32);
+    e1k_wr(bar, E_TDLEN, NTX * 16);
+    e1k_wr(bar, E_TDH, 0);
+    e1k_wr(bar, E_TDT, 0);
+    e1k_wr(bar, E_TCTL, (1 << 1) | (1 << 3) | (0x0f << 4) | (0x40 << 12));
+    e1k_wr(bar, E_TIPG, 0x0060_200a);
+    let link = (e1k_rd(bar, E_STATUS) & 2) != 0;
+    let model = (chrox_pci_id(pi) >> 16) & 0xffff;
+    critical {
+        for n in nets {
+            nets[n].nic = true;
+            nets[n].model = if model == 0x10d3 { 2 } else { 1 };
+            nets[n].devid = chrox_pci_id(pi);
+            nets[n].mac = mac;
+            nets[n].link = link;
+        }
+    }
+    npriv.alloc(NetPriv { bar: bar, rx_next: 0, tx_next: 0, xid: (chrox_random64() & 0xffff_ffff) as u32, dhcp_t: 0, dhcp_tries: 0,
+                          offer: 0, server: 0, dterm: None,
+                          ping_ip: 0, ping_seq: 0, ping_left: 0, ping_t: 0, ping_ok: 0, ping_sent: 0, pterm: None,
+                          ping_active: false, ping_wait: false,
+                          dns_id: 0, dns_t: 0, dns_tries: 0, dns_name: [0; 128], dns_len: 0, dns_term: None, dns_tab: None,
+                          dns_for_http: false, dns_port: 80,
+                          tcp_state: 0, tcp_lport: 0, tcp_ip: 0, tcp_port: 0, snd_nxt: 0, rcv_nxt: 0, tcp_t: 0, tcp_tries: 0,
+                          req: [0; 512], req_len: 0, got: 0, hterm: None, htab: None,
+                          eport: (49152 + (chrox_random64() % 8192)) as u16, ipid: 1 });
+    put_str("[net] e1000-family NIC ");
+    put_hex(chrox_pci_id(pi) as u64);
+    put_str(" link ");
+    print_str(if link { "up" } else { "down" });
+    true
+}
+
+fn my_mac(out: &mut [u8; 6]) {
+    let mut m: [u8; 6] = [0; 6];
+    critical { for n in nets { m = nets[n].mac; } }
+    *out = m;
+}
+
+fn my_ip() -> u32 {
+    let mut v: u32 = 0;
+    critical { for n in nets { v = nets[n].ip; } }
+    v
+}
+
+// フレームを送る（buf[0..n]、n ≤ 1514） / transmit a frame
+fn nic_send(buf: &[u8; 2048], n: u64) -> bool {
+    let len = min(max(n, 60), 1514);
+    let mut bar: u64 = 0;
+    let mut slot: u32 = 0;
+    for p in npriv {
+        bar = npriv[p].bar;
+        slot = npriv[p].tx_next;
+    }
+    if bar == 0 { return false; }
+    if (txd[slot as usize].status & 1) == 0 { return false; } // まだ送り終わっていない / not sent yet
+    let base = (slot as u64) * 2048;
+    for k in 0..len { txb[base + k] = buf[k as usize]; }
+    txd[slot as usize].len = len as u16;
+    txd[slot as usize].status = 0;
+    txd[slot as usize].cmd = 1 | 2 | 8; // EOP | IFCS | RS
+    let next = (slot + 1) % NTX;
+    for p in npriv { npriv[p].tx_next = next; }
+    e1k_wr(bar, E_TDT, next);
+    critical {
+        for s in nets {
+            nets[s].tx += 1;
+            nets[s].txb += len;
+        }
+    }
+    true
+}
+
+// ───── 受信 / reception ─────
+fn nic_poll() -> u32 {
+    let mut bar: u64 = 0;
+    let mut next: u32 = 0;
+    for p in npriv {
+        bar = npriv[p].bar;
+        next = npriv[p].rx_next;
+    }
+    if bar == 0 { return 0; }
+    let mut done: u32 = 0;
+    while done < 32 {
+        let st = rxd[next as usize].status;
+        if (st & 1) == 0 { break; }
+        // デバイスが書いた長さは信頼しない / the length written by the device is not trusted
+        let n = min(rxd[next as usize].len as u64, 2048);
+        let eop = (st & 2) != 0;
+        let mut pkt: [u8; 2048] = [0; 2048];
+        let base = (next as u64) * 2048;
+        for k in 0..n { pkt[k as usize] = rxb[base + k]; }
+        rxd[next as usize].status = 0;
+        e1k_wr(bar, E_RDT, next);
+        next = (next + 1) % NRX;
+        for p in npriv { npriv[p].rx_next = next; }
+        done += 1;
+        if !eop || n < 14 { continue; }
+        critical {
+            for s in nets {
+                nets[s].rx += 1;
+                nets[s].rxb += n;
+            }
+        }
+        // NIC の入口のファイアウォール: ここを通ったフレームだけがプロトコルへ / the firewall at the NIC: only frames that
+        // pass reach the protocols
+        if fw_check(&pkt, n) { on_frame(&mut pkt, n); }
+    }
+    done
+}
+
+// ───── ファイアウォール / firewall ─────
+fn fw_enabled() -> bool {
+    let mut v = false;
+    critical { for n in nets { v = nets[n].fw; } }
+    v
+}
+
+fn fw_set(on: bool) {
+    critical { for n in nets { nets[n].fw = on; } }
+    dirty_app(APP_NET);
+    dirty_taskbar();
+}
+
+fn fw_count(kind: u32) {
+    critical {
+        for s in nets {
+            if kind == 0 { nets[s].pass += 1; } else {
+                nets[s].drop += 1;
+                if kind == 1 { nets[s].drop_unsol += 1; }
+                if kind == 2 { nets[s].drop_bad += 1; }
+                if kind == 3 { nets[s].drop_ping += 1; }
+            }
+        }
+    }
+}
+
+fn port_allowed(p: u16) -> bool {
+    let mut ok = false;
+    critical {
+        for s in nets {
+            for k in 0..8 {
+                if k < nets[s].nallow && nets[s].allow[k as usize] == p { ok = true; }
+            }
+        }
+    }
+    ok
+}
+
+// 1 の補数和（wrapping なので止まらない） / the ones-complement sum (wrapping: never stops)
+fn csum_add(sum: u32, s: &[u8; 2048], off: u64, len: u64) -> u32 {
+    let mut acc = sum;
+    let mut i: u64 = 0;
+    while i + 1 < len && off + i + 1 < 2048 {
+        acc = acc.wrapping_add(((s[(off + i) as usize] as u32) << 8) | (s[(off + i + 1) as usize] as u32));
+        i += 2;
+    }
+    if i < len && off + i < 2048 { acc = acc.wrapping_add((s[(off + i) as usize] as u32) << 8); }
+    acc
+}
+
+fn csum_fold(sum: u32) -> u16 {
+    let mut s = sum;
+    while (s >> 16) != 0 { s = (s & 0xffff) + (s >> 16); }
+    (s ^ 0xffff) as u16
+}
+
+// 形の検査（arena に触れない純粋な関数。自己診断からも呼べる）: 0 = ARP、1 = 自分宛ての IPv4、2 = 壊れた IPv4、
+// 3 = 自分宛てでない、4 = それ以外の種類 / shape check (pure: touches no arena, so the self-test may call it):
+// 0 = ARP, 1 = IPv4 for us, 2 = malformed IPv4, 3 = not for us, 4 = another ethertype
+fn fw_sanity(pkt: &[u8; 2048], n: u64, me: u32) -> u32 {
+    let mut kind: u16 = 0;
+    if let Some(e) = pkt.view(Eth, 0) { kind = e.kind; }
+    if kind == ETH_ARP { return 0; }
+    if kind != ETH_IP { return 4; }
+    let mut ihl: u64 = 0;
+    let mut tot: u64 = 0;
+    let mut dst: u32 = 0;
+    let mut frag: u16 = 0;
+    if let Some(ip) = pkt.view(Ipv4, 14) {
+        ihl = ((ip.vihl & 15) as u64) * 4;
+        tot = ip.len as u64;
+        dst = ip.dst;
+        frag = ip.frag;
+        if (ip.vihl >> 4) != 4 { ihl = 0; }
+    }
+    if ihl < 20 || tot < ihl || 14 + tot > n || csum_fold(csum_add(0, pkt, 14, ihl)) != 0 || (frag & 0x3fff) != 0 { return 2; }
+    if dst != me && dst != 0xffff_ffff { return 3; }
+    1
+}
+
+// 戻り値: 通すなら true（数えるのもここ） / true when the frame passes (counted here)
+fn fw_check(pkt: &[u8; 2048], n: u64) -> bool {
+    let sane = fw_sanity(pkt, n, my_ip());
+    if sane == 0 {
+        fw_count(0);
+        return true;
+    }
+    if sane == 4 || sane == 3 {
+        fw_count(1);
+        return false;
+    }
+    if sane == 2 {
+        fw_count(2);
+        return false;
+    }
+    let mut ihl: u64 = 0;
+    let mut proto: u8 = 0;
+    let mut src: u32 = 0;
+    if let Some(ip) = pkt.view(Ipv4, 14) {
+        ihl = ((ip.vihl & 15) as u64) * 4;
+        proto = ip.proto;
+        src = ip.src;
+    }
+    if !fw_enabled() {
+        fw_count(0);
+        return true;
+    }
+    let l4 = 14 + ihl;
+    if proto == P_ICMP {
+        let mut t: u8 = 255;
+        let mut id: u16 = 0;
+        if let Some(ic) = pkt.view(Icmp, l4) {
+            t = ic.kind;
+            id = ic.id;
+        }
+        if t == 0 && id == 0xc0de { fw_count(0); return true; } // 自分の ping の答え / replies to our ping
+        if t == 8 {
+            let mut ok = false;
+            critical { for s in nets { ok = nets[s].ping_in; } }
+            if ok { fw_count(0); return true; }
+            fw_count(3);
+            return false;
+        }
+        if t == 3 || t == 11 { fw_count(0); return true; } // 到達不能・時間切れ（関連） / unreachable, time exceeded (related)
+        fw_count(1);
+        return false;
+    }
+    if proto == P_UDP || proto == P_TCP {
+        let mut sport: u16 = 0;
+        let mut dport: u16 = 0;
+        if let Some(u) = pkt.view(Udp, l4) {
+            sport = u.sport;
+            dport = u.dport;
+        }
+        // DHCP の答え（ブロードキャストでも来る） / DHCP answers (may be broadcast)
+        if proto == P_UDP && sport == 67 && dport == 68 { fw_count(0); return true; }
+        if conn_match(proto, dport, src, sport) { fw_count(0); return true; }
+        if port_allowed(dport) { fw_count(0); return true; }
+        fw_count(1);
+        return false;
+    }
+    fw_count(1);
+    false
+}
+
+fn conn_match(proto: u8, lport: u16, rip: u32, rport: u16) -> bool {
+    let now = timer_now();
+    let mut ok = false;
+    for c in conns {
+        if conns[c].proto == proto && conns[c].lport == lport && conns[c].rip == rip && conns[c].rport == rport {
+            conns[c].last = now;
+            conns[c].hits += 1;
+            ok = true;
+        }
+    }
+    ok
+}
+
+// 送った通信を接続表へ（古いものは 5 分で消える） / record outbound traffic (entries expire after 5 minutes)
+fn conn_note(proto: u8, lport: u16, rip: u32, rport: u16) {
+    let now = timer_now();
+    for c in conns {
+        if conns[c].proto == proto && conns[c].lport == lport && conns[c].rip == rip && conns[c].rport == rport {
+            conns[c].last = now;
+            return;
+        }
+    }
+    if conns.len() >= 250 { conn_expire(true); }
+    conns.alloc(Conn { proto: proto, lport: lport, rip: rip, rport: rport, last: now, hits: 0 });
+    let k = conns.len() as u32;
+    critical { for s in nets { nets[s].conns = k; } }
+}
+
+fn conn_expire(force: bool) {
+    let now = timer_now();
+    let limit = timer_freq() * 300;
+    let mut old: Option<Id<conns>> = None;
+    let mut ot: u64 = 0xffff_ffff_ffff_ffff;
+    let mut dead: [Option<Id<conns>>; 16] = [None; 16];
+    let mut nd: usize = 0;
+    for c in conns {
+        if now.saturating_sub(conns[c].last) > limit && nd < 16 {
+            dead[nd] = Some(c);
+            nd += 1;
+        }
+        if conns[c].last < ot {
+            ot = conns[c].last;
+            old = Some(c);
+        }
+    }
+    for k in 0..nd {
+        if let Some(c) = dead[k] { conns.free(c); }
+    }
+    if force && nd == 0 {
+        if let Some(c) = old { conns.free(c); }
+    }
+    let k = conns.len() as u32;
+    critical { for s in nets { nets[s].conns = k; } }
+}
+
+// ───── フレームの処理 / frame processing ─────
+fn on_frame(pkt: &mut [u8; 2048], n: u64) {
+    let mut kind: u16 = 0;
+    if let Some(e) = pkt.view(Eth, 0) { kind = e.kind; }
+    if kind == ETH_ARP { on_arp(pkt); return; }
+    let mut ihl: u64 = 0;
+    let mut proto: u8 = 0;
+    let mut src: u32 = 0;
+    let mut tot: u64 = 0;
+    if let Some(ip) = pkt.view(Ipv4, 14) {
+        ihl = ((ip.vihl & 15) as u64) * 4;
+        proto = ip.proto;
+        src = ip.src;
+        tot = ip.len as u64;
+    }
+    let l4 = 14 + ihl;
+    let plen = tot.saturating_sub(ihl);
+    if proto == P_ICMP { on_icmp(pkt, l4, plen, src); }
+    if proto == P_UDP { on_udp(pkt, l4, plen, src); }
+    if proto == P_TCP { on_tcp(pkt, l4, plen, src); }
+    if n == 0 { }
+}
+
+fn on_arp(pkt: &mut [u8; 2048]) {
+    let me = my_ip();
+    let mut op: u16 = 0;
+    let mut spa: u32 = 0;
+    let mut tpa: u32 = 0;
+    let mut sha: [u8; 6] = [0; 6];
+    if let Some(a) = pkt.view(Arp, 14) {
+        op = a.op;
+        spa = a.spa;
+        tpa = a.tpa;
+        sha = a.sha;
+    }
+    if spa != 0 {
+        arp_learn(spa, &sha);
+        pend_flush(spa, &sha);
+    }
+    if op == 1 && tpa == me && me != 0 {
+        let mut mac: [u8; 6] = [0; 6];
+        my_mac(&mut mac);
+        let mut out: [u8; 2048] = [0; 2048];
+        if let Some(e) = out.view_mut(Eth, 0) {
+            e.dst = sha;
+            e.src = mac;
+            e.kind = ETH_ARP;
+        }
+        if let Some(a) = out.view_mut(Arp, 14) {
+            a.htype = 1;
+            a.ptype = 0x0800;
+            a.hlen = 6;
+            a.plen = 4;
+            a.op = 2;
+            a.sha = mac;
+            a.spa = me;
+            a.tha = sha;
+            a.tpa = spa;
+        }
+        nic_send(&out, 42);
+    }
+}
+
+fn arp_learn(ip: u32, mac: &[u8; 6]) {
+    let now = timer_now();
+    for a in arpt {
+        if arpt[a].ip == ip {
+            arpt[a].mac = *mac;
+            arpt[a].t = now;
+            return;
+        }
+    }
+    if arpt.len() >= 16 {
+        let mut old: Option<Id<arpt>> = None;
+        let mut ot: u64 = 0xffff_ffff_ffff_ffff;
+        for a in arpt {
+            if arpt[a].t < ot {
+                ot = arpt[a].t;
+                old = Some(a);
+            }
+        }
+        if let Some(o) = old { arpt.free(o); }
+    }
+    arpt.alloc(ArpEnt { ip: ip, mac: *mac, t: now });
+}
+
+// 次に送る相手（同じ網なら相手、違えば既定のゲートウェイ） / the next hop (the host itself on the same network, else the gateway)
+fn next_hop(dst: u32) -> u32 {
+    let mut mask: u32 = 0;
+    let mut gw: u32 = 0;
+    let me = my_ip();
+    critical {
+        for s in nets {
+            mask = nets[s].mask;
+            gw = nets[s].gw;
+        }
+    }
+    if (dst & mask) == (me & mask) || gw == 0 { dst } else { gw }
+}
+
+fn arp_lookup(hop: u32, out: &mut [u8; 6]) -> bool {
+    if hop == 0xffff_ffff {
+        *out = [255; 6];
+        return true;
+    }
+    for a in arpt {
+        if arpt[a].ip == hop {
+            *out = arpt[a].mac;
+            return true;
+        }
+    }
+    false
+}
+
+// ARP の問い合わせ / an ARP request
+fn arp_ask(hop: u32) {
+    let mut mac: [u8; 6] = [0; 6];
+    my_mac(&mut mac);
+    let me = my_ip();
+    let mut q: [u8; 2048] = [0; 2048];
+    if let Some(e) = q.view_mut(Eth, 0) {
+        e.dst = [255; 6];
+        e.src = mac;
+        e.kind = ETH_ARP;
+    }
+    if let Some(a) = q.view_mut(Arp, 14) {
+        a.htype = 1;
+        a.ptype = 0x0800;
+        a.hlen = 6;
+        a.plen = 4;
+        a.op = 1;
+        a.sha = mac;
+        a.spa = me;
+        a.tha = [0; 6];
+        a.tpa = hop;
+    }
+    nic_send(&q, 42);
+}
+
+// ARP の答えを待つフレーム（コア 2 だけ。1 秒で捨てる） / frames waiting for an ARP answer (core 2 only; dropped after 1 s)
+struct Pend { buf: [u8; 2048], n: u64, hop: u32, t: u64 }
+shared arena pend: Pend[4];
+
+fn pend_add(buf: &[u8; 2048], n: u64, hop: u32) -> bool {
+    if pend.len() >= 4 { return false; }
+    pend.alloc(Pend { buf: *buf, n: n, hop: hop, t: timer_now() });
+    true
+}
+
+// MAC が分かったら、待っていたフレームを送る / send the frames that waited for this MAC
+fn pend_flush(hop: u32, mac: &[u8; 6]) {
+    let mut ready: [Option<Id<pend>>; 4] = [None; 4];
+    let mut nr: usize = 0;
+    for q in pend {
+        if pend[q].hop == hop && nr < 4 {
+            ready[nr] = Some(q);
+            nr += 1;
+        }
+    }
+    for k in 0..nr {
+        if let Some(q) = ready[k] {
+            let mut out: [u8; 2048] = [0; 2048];
+            let mut n: u64 = 0;
+            if let Some(v) = pend.get(q) {
+                out = v.buf;
+                n = v.n;
+            }
+            pend.free(q);
+            if let Some(e) = out.view_mut(Eth, 0) { e.dst = *mac; }
+            nic_send(&out, n);
+        }
+    }
+}
+
+fn pend_expire(now: u64) {
+    let mut old: [Option<Id<pend>>; 4] = [None; 4];
+    let mut no: usize = 0;
+    for q in pend {
+        if now.saturating_sub(pend[q].t) > timer_freq() && no < 4 {
+            old[no] = Some(q);
+            no += 1;
+        }
+    }
+    for k in 0..no {
+        if let Some(q) = old[k] { pend.free(q); }
+    }
+}
+
+// IPv4 のヘッダを書いて送る（ペイロードは buf[34..34 + plen] に置いておく） / write the IPv4 header and send
+fn ip_send(buf: &mut [u8; 2048], dst: u32, proto: u8, plen: u64) -> bool {
+    let mut mac: [u8; 6] = [0; 6];
+    let hop = if dst == 0xffff_ffff { dst } else { next_hop(dst) };
+    let known = arp_lookup(hop, &mut mac);
+    let src = my_ip();
+    let mut id: u16 = 0;
+    for p in npriv {
+        id = npriv[p].ipid;
+        npriv[p].ipid = npriv[p].ipid.wrapping_add(1);
+    }
+    let mut me: [u8; 6] = [0; 6];
+    my_mac(&mut me);
+    if let Some(e) = buf.view_mut(Eth, 0) {
+        e.dst = mac;
+        e.src = me;
+        e.kind = ETH_IP;
+    }
+    if let Some(ip) = buf.view_mut(Ipv4, 14) {
+        ip.vihl = 0x45;
+        ip.tos = 0;
+        ip.len = (20 + plen) as u16;
+        ip.id = id;
+        ip.frag = 0x4000;
+        ip.ttl = 64;
+        ip.proto = proto;
+        ip.csum = 0;
+        ip.src = src;
+        ip.dst = dst;
+    }
+    let c = csum_fold(csum_add(0, buf, 14, 20));
+    if let Some(ip) = buf.view_mut(Ipv4, 14) { ip.csum = c; }
+    if known { return nic_send(buf, 34 + plen); }
+    // 相手の MAC はまだ分からない: 問い合わせ、答えが来たら送る / the MAC is not known yet: ask, send when the answer comes
+    arp_ask(hop);
+    pend_add(buf, 34 + plen, hop)
+}
+
+// ───── ICMP ─────
+fn on_icmp(pkt: &mut [u8; 2048], l4: u64, plen: u64, src: u32) {
+    let mut t: u8 = 255;
+    let mut id: u16 = 0;
+    let mut seq: u16 = 0;
+    if let Some(ic) = pkt.view(Icmp, l4) {
+        t = ic.kind;
+        id = ic.id;
+        seq = ic.seq;
+    }
+    if t == 8 && plen >= 8 && plen <= 1480 {
+        // エコー要求 → 応答（受け取ったバッファをその場で書き換える） / echo request → reply, rewritten in place
+        if let Some(ic) = pkt.view_mut(Icmp, l4) {
+            ic.kind = 0;
+            ic.csum = 0;
+        }
+        let c = csum_fold(csum_add(0, pkt, l4, plen));
+        if let Some(ic) = pkt.view_mut(Icmp, l4) { ic.csum = c; }
+        let mut out: [u8; 2048] = [0; 2048];
+        for k in 0..plen { out[(34 + k) as usize] = pkt[(l4 + k) as usize]; }
+        ip_send(&mut out, src, P_ICMP, plen);
+        return;
+    }
+    if t == 0 && id == 0xc0de {
+        let mut term: Option<Id<terms>> = None;
+        let mut rtt: u64 = 0;
+        let mut ok = false;
+        for p in npriv {
+            if npriv[p].ping_active && npriv[p].ping_wait && npriv[p].ping_ip == src && seq == npriv[p].ping_seq {
+                rtt = timer_now().saturating_sub(npriv[p].ping_t);
+                npriv[p].ping_ok += 1;
+                npriv[p].ping_wait = false;
+                term = npriv[p].pterm;
+                ok = true;
+            }
+        }
+        if ok {
+            let mut o = tnew();
+            tput(&mut o, "reply from ");
+            tip(&mut o, src);
+            tput(&mut o, ": seq=");
+            tnum(&mut o, seq as u64);
+            tput(&mut o, " time=");
+            let us = rtt * 1000000 / max(timer_freq(), 1);
+            tnum(&mut o, us / 1000);
+            tbyte(&mut o, 46);
+            tnum(&mut o, (us % 1000) / 100);
+            tput(&mut o, " ms");
+            answer(term, None, &o, false);
+        }
+    }
+}
+
+fn ping_send() {
+    let mut ip: u32 = 0;
+    let mut seq: u16 = 0;
+    for p in npriv {
+        ip = npriv[p].ping_ip;
+        npriv[p].ping_seq = npriv[p].ping_seq.wrapping_add(1);
+        seq = npriv[p].ping_seq;
+        npriv[p].ping_t = timer_now();
+        npriv[p].ping_sent += 1;
+    }
+    let mut out: [u8; 2048] = [0; 2048];
+    if let Some(ic) = out.view_mut(Icmp, 34) {
+        ic.kind = 8;
+        ic.code = 0;
+        ic.csum = 0;
+        ic.id = 0xc0de;
+        ic.seq = seq;
+    }
+    for k in 0..32 { out[(42 + k) as usize] = (65 + (k % 26)) as u8; }
+    let c = csum_fold(csum_add(0, &out, 34, 40));
+    if let Some(ic) = out.view_mut(Icmp, 34) { ic.csum = c; }
+    conn_note(P_ICMP, 0xc0de, ip, 0);
+    ip_send(&mut out, ip, P_ICMP, 40);
+}
+
+// ───── UDP: DHCP と DNS / UDP: DHCP and DNS ─────
+fn udp_send(out: &mut [u8; 2048], dst: u32, sport: u16, dport: u16, dlen: u64) -> bool {
+    if let Some(u) = out.view_mut(Udp, 34) {
+        u.sport = sport;
+        u.dport = dport;
+        u.len = (8 + dlen) as u16;
+        u.csum = 0;
+    }
+    if dst != 0xffff_ffff { conn_note(P_UDP, sport, dst, dport); }
+    ip_send(out, dst, P_UDP, 8 + dlen)
+}
+
+fn on_udp(pkt: &mut [u8; 2048], l4: u64, plen: u64, src: u32) {
+    let mut sport: u16 = 0;
+    let mut dport: u16 = 0;
+    let mut ulen: u64 = 0;
+    if let Some(u) = pkt.view(Udp, l4) {
+        sport = u.sport;
+        dport = u.dport;
+        ulen = u.len as u64;
+    }
+    let dlen = min(ulen.saturating_sub(8), plen.saturating_sub(8));
+    if sport == 67 && dport == 68 { on_dhcp(pkt, l4 + 8, dlen); }
+    if sport == 53 { on_dns(pkt, l4 + 8, dlen, src); }
+}
+
+fn dhcp_start(t: Option<Id<terms>>) {
+    for p in npriv {
+        npriv[p].xid = npriv[p].xid.wrapping_add(0x1001);
+        npriv[p].dhcp_tries = 0;
+        npriv[p].dterm = t;
+    }
+    critical { for s in nets { nets[s].dhcp = 1; } }
+    dhcp_send(1, 0, 0);
+}
+
+// DHCP の DISCOVER（1）と REQUEST（3） / DHCP DISCOVER (1) and REQUEST (3)
+fn dhcp_send(msg: u8, want: u32, server: u32) {
+    let mut xid: u32 = 0;
+    for p in npriv {
+        xid = npriv[p].xid;
+        npriv[p].dhcp_t = timer_now();
+        npriv[p].dhcp_tries += 1;
+    }
+    let mut mac: [u8; 6] = [0; 6];
+    my_mac(&mut mac);
+    let mut out: [u8; 2048] = [0; 2048];
+    if let Some(d) = out.view_mut(Dhcp, 42) {
+        d.op = 1;
+        d.htype = 1;
+        d.hlen = 6;
+        d.xid = xid;
+        d.flags = 0x8000;
+        for k in 0..6 { d.chaddr[k] = mac[k]; }
+        d.cookie = 0x6382_5363;
+    }
+    // オプション / options
+    let mut o: u64 = 42 + 240;
+    let opts: [u8; 9] = [53, 1, msg, 55, 3, 1, 3, 6, 12];
+    for k in 0..9 { out[(o + k) as usize] = opts[k as usize]; }
+    o += 9;
+    // ホスト名 chrox / host name chrox
+    let hn: [u8; 6] = [5, 99, 104, 114, 111, 120];
+    for k in 0..6 { out[(o + k) as usize] = hn[k as usize]; }
+    o += 6;
+    if msg == 3 {
+        out[o as usize] = 50;
+        out[(o + 1) as usize] = 4;
+        put_be32(&mut out, o + 2, want);
+        o += 6;
+        out[o as usize] = 54;
+        out[(o + 1) as usize] = 4;
+        put_be32(&mut out, o + 2, server);
+        o += 6;
+    }
+    out[o as usize] = 255;
+    o += 1;
+    let dlen = o - 42;
+    udp_send(&mut out, 0xffff_ffff, 68, 67, dlen);
+}
+
+fn put_be32(b: &mut [u8; 2048], o: u64, v: u32) {
+    b[o as usize] = (v >> 24) as u8;
+    b[(o + 1) as usize] = ((v >> 16) & 255) as u8;
+    b[(o + 2) as usize] = ((v >> 8) & 255) as u8;
+    b[(o + 3) as usize] = (v & 255) as u8;
+}
+
+fn get_be32(b: &[u8; 2048], o: u64) -> u32 {
+    if o + 3 >= 2048 { return 0; }
+    ((b[o as usize] as u32) << 24) | ((b[(o + 1) as usize] as u32) << 16) | ((b[(o + 2) as usize] as u32) << 8) | (b[(o + 3) as usize] as u32)
+}
+
+fn on_dhcp(pkt: &mut [u8; 2048], off: u64, len: u64) {
+    let mut xid: u32 = 0;
+    let mut yi: u32 = 0;
+    if let Some(d) = pkt.view(Dhcp, off) {
+        xid = d.xid;
+        yi = d.yiaddr;
+    }
+    let mut want: u32 = 0;
+    for p in npriv { want = npriv[p].xid; }
+    if xid != want || len < 240 { return; }
+    let mut msg: u8 = 0;
+    let mut mask: u32 = 0;
+    let mut gw: u32 = 0;
+    let mut dns: u32 = 0;
+    let mut server: u32 = 0;
+    let mut lease: u32 = 0;
+    let mut o = off + 240;
+    let end = min(off + len, 2048);
+    while o + 1 < end {
+        let code = pkt[o as usize];
+        if code == 255 { break; }
+        if code == 0 { o += 1; continue; }
+        let l = pkt[(o + 1) as usize] as u64;
+        let v = o + 2;
+        if v + l > end { break; }
+        if code == 53 && l >= 1 { msg = pkt[v as usize]; }
+        if code == 1 && l >= 4 { mask = get_be32(pkt, v); }
+        if code == 3 && l >= 4 { gw = get_be32(pkt, v); }
+        if code == 6 && l >= 4 { dns = get_be32(pkt, v); }
+        if code == 54 && l >= 4 { server = get_be32(pkt, v); }
+        if code == 51 && l >= 4 { lease = get_be32(pkt, v); }
+        o = v + l;
+    }
+    if msg == 2 {
+        for p in npriv {
+            npriv[p].offer = yi;
+            npriv[p].server = server;
+            npriv[p].dhcp_tries = 0;
+        }
+        critical { for s in nets { nets[s].dhcp = 2; } }
+        dhcp_send(3, yi, server);
+    } else if msg == 5 {
+        let mut term: Option<Id<terms>> = None;
+        for p in npriv { term = npriv[p].dterm; }
+        critical {
+            for s in nets {
+                nets[s].ip = yi;
+                nets[s].mask = mask;
+                nets[s].gw = gw;
+                nets[s].dns = dns;
+                nets[s].dhcp = 3;
+                nets[s].lease = lease;
+                nets[s].up_since = timer_now();
+            }
+        }
+        let mut t = tnew();
+        tput(&mut t, "DHCP: ");
+        tip(&mut t, yi);
+        tput(&mut t, " mask ");
+        tip(&mut t, mask);
+        tput(&mut t, " gateway ");
+        tip(&mut t, gw);
+        tput(&mut t, " dns ");
+        tip(&mut t, dns);
+        answer(term, None, &t, true);
+        put_str("[net] ");
+        klog_txt(&t);
+    } else if msg == 6 {
+        critical { for s in nets { nets[s].dhcp = 0; } }
+    }
+}
+
+fn tip(t: &mut Txt, ip: u32) {
+    tnum(t, (ip >> 24) as u64);
+    tbyte(t, 46);
+    tnum(t, ((ip >> 16) & 255) as u64);
+    tbyte(t, 46);
+    tnum(t, ((ip >> 8) & 255) as u64);
+    tbyte(t, 46);
+    tnum(t, (ip & 255) as u64);
+}
+
+// DNS の A レコードを問う / ask for an A record
+fn dns_send() {
+    let mut dns: u32 = 0;
+    critical { for s in nets { dns = nets[s].dns; } }
+    if dns == 0 { return; }
+    let mut out: [u8; 2048] = [0; 2048];
+    let mut id: u16 = 0;
+    let mut name: [u8; 128] = [0; 128];
+    let mut nl: u32 = 0;
+    let mut port: u16 = 0;
+    for p in npriv {
+        npriv[p].dns_id = npriv[p].dns_id.wrapping_add(0x3b1);
+        id = npriv[p].dns_id;
+        name = npriv[p].dns_name;
+        nl = npriv[p].dns_len;
+        npriv[p].dns_t = timer_now();
+        npriv[p].dns_tries += 1;
+        npriv[p].eport = if npriv[p].eport >= 65000 { 49152 } else { npriv[p].eport + 1 };
+        port = npriv[p].eport;
+    }
+    if let Some(h) = out.view_mut(DnsHdr, 42) {
+        h.id = id;
+        h.flags = 0x0100;
+        h.qd = 1;
+    }
+    // 名前を長さ付きのラベルへ / the name as length-prefixed labels
+    let mut o: u64 = 54;
+    let mut start: u32 = 0;
+    let mut i: u32 = 0;
+    while i <= nl {
+        if i == nl || name[i as usize] == 46 {
+            let l = i - start;
+            if l > 0 && l < 64 {
+                out[o as usize] = l as u8;
+                o += 1;
+                for k in 0..l {
+                    out[o as usize] = name[(start + k) as usize];
+                    o += 1;
+                }
+            }
+            start = i + 1;
+        }
+        i += 1;
+    }
+    out[o as usize] = 0;
+    out[(o + 1) as usize] = 0;
+    out[(o + 2) as usize] = 1;
+    out[(o + 3) as usize] = 0;
+    out[(o + 4) as usize] = 1;
+    o += 5;
+    udp_send(&mut out, dns, port, 53, o - 42);
+}
+
+// 名前を飛ばす（圧縮ポインタも） / skip a name (compression pointers too)
+fn dns_skip(pkt: &[u8; 2048], o: u64, end: u64) -> u64 {
+    let mut p = o;
+    let mut guard: u32 = 0;
+    while p < end && guard < 128 {
+        let l = pkt[p as usize];
+        if l == 0 { return p + 1; }
+        if (l & 0xc0) == 0xc0 { return p + 2; }
+        p += (l as u64) + 1;
+        guard += 1;
+    }
+    end
+}
+
+fn on_dns(pkt: &mut [u8; 2048], off: u64, len: u64, src: u32) {
+    let mut id: u16 = 0;
+    let mut an: u16 = 0;
+    let mut qd: u16 = 0;
+    let mut flags: u16 = 0;
+    if let Some(h) = pkt.view(DnsHdr, off) {
+        id = h.id;
+        an = h.an;
+        qd = h.qd;
+        flags = h.flags;
+    }
+    let mut want: u16 = 0;
+    let mut term: Option<Id<terms>> = None;
+    let mut tab: Option<Id<tabs>> = None;
+    let mut for_http = false;
+    let mut hport: u16 = 80;
+    for p in npriv {
+        want = npriv[p].dns_id;
+        term = npriv[p].dns_term;
+        tab = npriv[p].dns_tab;
+        for_http = npriv[p].dns_for_http;
+        hport = npriv[p].dns_port;
+    }
+    if id != want || npriv_dns_t() == 0 { return; }
+    for p in npriv { npriv[p].dns_t = 0; }
+    let end = min(off + len, 2048);
+    let mut o = off + 12;
+    for _q in 0..min(qd, 4) { o = dns_skip(pkt, o, end) + 4; }
+    let mut addr: u32 = 0;
+    let mut k: u16 = 0;
+    while k < min(an, 16) && o + 10 < end {
+        o = dns_skip(pkt, o, end);
+        if o + 10 > end { break; }
+        let typ = ((pkt[o as usize] as u32) << 8) | pkt[(o + 1) as usize] as u32;
+        let rdl = (((pkt[(o + 8) as usize] as u32) << 8) | pkt[(o + 9) as usize] as u32) as u64;
+        if typ == 1 && rdl == 4 && o + 14 <= end && addr == 0 { addr = get_be32(pkt, o + 10); }
+        o = o + 10 + rdl;
+        k += 1;
+    }
+    let mut t = tnew();
+    if addr != 0 {
+        tput(&mut t, "dns: ");
+        tip(&mut t, addr);
+    } else {
+        tput(&mut t, "dns: no address (rcode ");
+        tnum(&mut t, (flags & 15) as u64);
+        tput(&mut t, ")");
+    }
+    if src == 0 { }
+    if for_http && addr != 0 {
+        answer(term, tab, &t, false);
+        tcp_connect(addr, hport);
+    } else {
+        answer(term, tab, &t, !for_http || addr == 0);
+    }
+}
+
+fn npriv_dns_t() -> u64 {
+    let mut v: u64 = 0;
+    for p in npriv { v = npriv[p].dns_t; }
+    v
+}
+
+// ───── TCP（HTTP/1.1 の 1 本だけのクライアント） / TCP (a single HTTP/1.1 client connection) ─────
+const T_CLOSED: u32 = 0;
+const T_SYN: u32 = 1;
+const T_EST: u32 = 2;
+const T_FIN: u32 = 3;
+const TF_FIN: u8 = 1;
+const TF_SYN: u8 = 2;
+const TF_RST: u8 = 4;
+const TF_PSH: u8 = 8;
+const TF_ACK: u8 = 16;
+
+fn tcp_connect(ip: u32, port: u16) {
+    let iss = (chrox_random64() & 0x7fff_ffff) as u32;
+    for p in npriv {
+        npriv[p].eport = if npriv[p].eport >= 65000 { 49152 } else { npriv[p].eport + 1 };
+        npriv[p].tcp_lport = npriv[p].eport;
+        npriv[p].tcp_ip = ip;
+        npriv[p].tcp_port = port;
+        npriv[p].snd_nxt = iss;
+        npriv[p].rcv_nxt = 0;
+        npriv[p].tcp_state = T_SYN;
+        npriv[p].tcp_tries = 0;
+        npriv[p].got = 0;
+    }
+    tcp_seg(TF_SYN, 0, true);
+}
+
+// 1 つのセグメントを送る（syn: SYN を数え直さない再送のため snd_nxt を進めない） / send one segment
+fn tcp_seg(flags: u8, dlen: u64, syn: bool) {
+    let mut ip: u32 = 0;
+    let mut lp: u16 = 0;
+    let mut rp: u16 = 0;
+    let mut seq: u32 = 0;
+    let mut ack: u32 = 0;
+    let mut req: [u8; 512] = [0; 512];
+    for p in npriv {
+        ip = npriv[p].tcp_ip;
+        lp = npriv[p].tcp_lport;
+        rp = npriv[p].tcp_port;
+        seq = npriv[p].snd_nxt;
+        ack = npriv[p].rcv_nxt;
+        req = npriv[p].req;
+        npriv[p].tcp_t = timer_now();
+    }
+    let mut out: [u8; 2048] = [0; 2048];
+    let hl: u64 = if syn { 24 } else { 20 };
+    if let Some(t) = out.view_mut(Tcp, 34) {
+        t.sport = lp;
+        t.dport = rp;
+        t.seq = seq;
+        t.ack = ack;
+        t.off = ((hl / 4) << 4) as u8;
+        t.flags = flags;
+        t.win = 8192;
+        t.csum = 0;
+    }
+    if syn {
+        // MSS 1460
+        out[54] = 2;
+        out[55] = 4;
+        out[56] = 0x05;
+        out[57] = 0xb4;
+    }
+    for k in 0..min(dlen, 512) { out[(34 + hl + k) as usize] = req[k as usize]; }
+    let src = my_ip();
+    let tl = hl + dlen;
+    // 擬似ヘッダつきのチェックサム / checksum with the pseudo header
+    let mut s: u32 = 0;
+    s = s.wrapping_add(src >> 16).wrapping_add(src & 0xffff).wrapping_add(ip >> 16).wrapping_add(ip & 0xffff);
+    s = s.wrapping_add(6).wrapping_add(tl as u32);
+    let c = csum_fold(csum_add(s, &out, 34, tl));
+    if let Some(t) = out.view_mut(Tcp, 34) { t.csum = c; }
+    conn_note(P_TCP, lp, ip, rp);
+    ip_send(&mut out, ip, P_TCP, tl);
+}
+
+fn on_tcp(pkt: &mut [u8; 2048], l4: u64, plen: u64, src: u32) {
+    let mut sport: u16 = 0;
+    let mut dport: u16 = 0;
+    let mut seq: u32 = 0;
+    let mut flags: u8 = 0;
+    let mut off: u64 = 0;
+    if let Some(t) = pkt.view(Tcp, l4) {
+        sport = t.sport;
+        dport = t.dport;
+        seq = t.seq;
+        flags = t.flags;
+        off = ((t.off >> 4) as u64) * 4;
+    }
+    let mut st: u32 = 0;
+    let mut ok = false;
+    let mut term: Option<Id<terms>> = None;
+    let mut tab: Option<Id<tabs>> = None;
+    for p in npriv {
+        st = npriv[p].tcp_state;
+        ok = npriv[p].tcp_ip == src && npriv[p].tcp_port == sport && npriv[p].tcp_lport == dport;
+        term = npriv[p].hterm;
+        tab = npriv[p].htab;
+    }
+    if !ok || st == T_CLOSED || off < 20 || off > plen { return; }
+    if (flags & TF_RST) != 0 {
+        for p in npriv { npriv[p].tcp_state = T_CLOSED; }
+        let mut t = tnew();
+        tput(&mut t, "http: connection refused / reset");
+        answer(term, tab, &t, true);
+        return;
+    }
+    if st == T_SYN {
+        if (flags & (TF_SYN | TF_ACK)) == (TF_SYN | TF_ACK) {
+            let mut rl: u32 = 0;
+            for p in npriv {
+                npriv[p].rcv_nxt = seq.wrapping_add(1);
+                npriv[p].snd_nxt = npriv[p].snd_nxt.wrapping_add(1);
+                npriv[p].tcp_state = T_EST;
+                npriv[p].tcp_tries = 0;
+                rl = npriv[p].req_len;
+            }
+            tcp_seg(TF_ACK, 0, false);
+            tcp_seg(TF_ACK | TF_PSH, rl as u64, false);
+            for p in npriv { npriv[p].snd_nxt = npriv[p].snd_nxt.wrapping_add(rl); }
+        }
+        return;
+    }
+    let dlen = plen - off;
+    let mut expect: u32 = 0;
+    for p in npriv { expect = npriv[p].rcv_nxt; }
+    if dlen > 0 {
+        if seq == expect {
+            // 順番どおりのデータだけを受け取り、答えとして渡す / take in-order data only and pass it on
+            let base = l4 + off;
+            let mut k: u64 = 0;
+            while k < dlen {
+                let mut t = tnew();
+                let mut j: u64 = 0;
+                while j < 180 && k + j < dlen {
+                    let c = pkt[(base + k + j) as usize];
+                    if c != 13 { tbyte(&mut t, c); }
+                    j += 1;
+                }
+                k += j;
+                answer_raw(term, tab, &t);
+            }
+            for p in npriv {
+                npriv[p].rcv_nxt = npriv[p].rcv_nxt.wrapping_add(dlen as u32);
+                npriv[p].got += dlen;
+            }
+        }
+        tcp_seg(TF_ACK, 0, false);
+    }
+    if (flags & TF_FIN) != 0 {
+        let mut got: u64 = 0;
+        for p in npriv {
+            if seq.wrapping_add(dlen as u32) == npriv[p].rcv_nxt { npriv[p].rcv_nxt = npriv[p].rcv_nxt.wrapping_add(1); }
+            npriv[p].tcp_state = T_CLOSED;
+            got = npriv[p].got;
+        }
+        tcp_seg(TF_FIN | TF_ACK, 0, false);
+        let mut t = tnew();
+        tput(&mut t, "\n[http: ");
+        tnum(&mut t, got);
+        tput(&mut t, " bytes received, connection closed]");
+        answer(term, tab, &t, true);
+    }
+}
+
+// ───── 答え（コア 0 へ） / answers to core 0 ─────
+fn answer(term: Option<Id<terms>>, tab: Option<Id<tabs>>, t: &Txt, done: bool) {
+    let mut a = own NetAns { term: term, tab: tab, text: [0; 200], len: 0, done: done, toast: term.is_none() && tab.is_none(), raw: false };
+    let n = min(t.n, 199);
+    for i in 0..n { a.text[i as usize] = t.b[i as usize]; }
+    a.text[n as usize] = 10;
+    a.len = n + 1;
+    neta.send(a);
+}
+
+// 改行を足さない答え（HTTP の本文） / an answer without an added newline (HTTP bodies)
+fn answer_raw(term: Option<Id<terms>>, tab: Option<Id<tabs>>, t: &Txt) {
+    let mut a = own NetAns { term: term, tab: tab, text: [0; 200], len: 0, done: false, toast: false, raw: true };
+    let n = min(t.n, 200);
+    for i in 0..n { a.text[i as usize] = t.b[i as usize]; }
+    a.len = n;
+    neta.send(a);
+}
+
+// コア 0: 答えをターミナル・タブ・通知へ / core 0: answers to terminals, tabs or toasts
+fn net_drain() -> u32 {
+    let mut n: u32 = 0;
+    loop {
+        match neta.recv() {
+            Some(a) => {
+                n += 1;
+                if let Some(t) = a.term {
+                    term_bytes(t, &a.text, a.len as u64);
+                    if a.done {
+                        if let Some(v) = terms.get_mut(t) { v.busy = false; }
+                    }
+                }
+                if let Some(tb) = a.tab { browser_feed(tb, &a.text, a.len as u64, a.done, a.raw); }
+                if a.toast {
+                    let mut t = tnew();
+                    for i in 0..min(a.len, 90) {
+                        let c = a.text[i as usize];
+                        if c != 10 { tbyte(&mut t, c); }
+                    }
+                    toast_txt(&t);
+                }
+                drop(a);
+                dirty_app(APP_NET);
+                dirty_taskbar();
+            }
+            None => break,
+        }
+        if n > 64 { break; }
+    }
+    n
+}
+
+// ───── コア 2 のループ / the loop of core 2 ─────
+fn core_net(c: u64) {
+    let me = c as u32;
+    tick_start();
+    let ok = nic_init();
+    if ok { dhcp_start(None); }
+    let mut last_expire = timer_now();
+    loop {
+        let t0 = timer_now();
+        let mut work: u64 = 0;
+        if ok {
+            work += nic_poll() as u64;
+            net_timers();
+            pend_expire(t0);
+            if t0.saturating_sub(last_expire) > timer_freq() * 10 {
+                last_expire = t0;
+                conn_expire(false);
+            }
+        }
+        loop {
+            match netq.recv() {
+                Some(r) => {
+                    work += 1;
+                    net_handle(r, ok);
+                }
+                None => break,
+            }
+        }
+        let t1 = timer_now();
+        sleep_tick();
+        stat_add(me, t1 - t0, timer_now() - t0, work);
+    }
+}
+
+fn net_handle(r: own NetReq, ok: bool) {
+    let term = r.term;
+    let tab = r.tab;
+    if !ok {
+        let mut t = tnew();
+        tput(&mut t, "net: no supported network card (Chrox 1.0 drives Intel e1000 / e1000e)");
+        answer(term, tab, &t, true);
+        drop(r);
+        return;
+    }
+    let kind = r.kind;
+    if kind == NET_DHCP {
+        dhcp_start(term);
+        let mut t = tnew();
+        tput(&mut t, "dhcp: discovering ...");
+        answer(term, None, &t, false);
+    } else if kind == NET_PING {
+        if my_ip() == 0 {
+            let mut t = tnew();
+            tput(&mut t, "ping: no address yet (run dhcp)");
+            answer(term, None, &t, true);
+        } else {
+            for p in npriv {
+                npriv[p].ping_ip = r.ip;
+                npriv[p].ping_left = max(min(r.n, 20), 1);
+                npriv[p].ping_ok = 0;
+                npriv[p].ping_sent = 0;
+                npriv[p].pterm = term;
+                npriv[p].ping_t = 0;
+                npriv[p].ping_active = true;
+                npriv[p].ping_wait = false;
+            }
+        }
+    } else if kind == NET_DNS || kind == NET_HTTP {
+        for p in npriv {
+            npriv[p].dns_name = [0; 128];
+            for k in 0..min(r.blen, 128) { npriv[p].dns_name[k as usize] = r.buf[k as usize]; }
+            npriv[p].dns_len = min(r.blen, 128);
+            npriv[p].dns_term = term;
+            npriv[p].dns_tab = tab;
+            npriv[p].dns_tries = 0;
+            npriv[p].dns_for_http = kind == NET_HTTP;
+            npriv[p].dns_port = r.port as u16;
+            npriv[p].hterm = term;
+            npriv[p].htab = tab;
+        }
+        if kind == NET_HTTP {
+            http_prepare(&r);
+            if r.ip != 0 {
+                tcp_connect(r.ip, r.port as u16);
+            } else {
+                dns_send();
+            }
+        } else {
+            dns_send();
+        }
+    }
+    drop(r);
+}
+
+// GET の要求を作る（buf = ホスト名、パスは buf の 64 バイト目から） / build the GET request
+fn http_prepare(r: &NetReq) {
+    let mut req: [u8; 512] = [0; 512];
+    let mut n: usize = 0;
+    let head: Str = "GET ";
+    for i in 0..head.len() { req[n] = head.byte(i); n += 1; }
+    let pl = min(r.n as u32, 64);
+    if pl == 0 {
+        req[n] = 47;
+        n += 1;
+    }
+    for k in 0..pl {
+        req[n] = r.buf[(64 + k) as usize];
+        n += 1;
+    }
+    let mid: Str = " HTTP/1.1\r\nHost: ";
+    for i in 0..mid.len() { req[n] = mid.byte(i); n += 1; }
+    for k in 0..min(r.blen, 64) {
+        req[n] = r.buf[k as usize];
+        n += 1;
+    }
+    let tail: Str = "\r\nUser-Agent: Chrox/1.0\r\nAccept: text/html, text/plain\r\nConnection: close\r\n\r\n";
+    for i in 0..tail.len() { req[n] = tail.byte(i); n += 1; }
+    for p in npriv {
+        npriv[p].req = req;
+        npriv[p].req_len = n as u32;
+    }
+}
+
+// 再送と時間切れ / retransmissions and timeouts
+fn net_timers() {
+    let now = timer_now();
+    let f = timer_freq();
+    let mut dhcp: u32 = 0;
+    critical { for s in nets { dhcp = nets[s].dhcp; } }
+    let mut dt: u64 = 0;
+    let mut tries: u32 = 0;
+    let mut offer: u32 = 0;
+    let mut server: u32 = 0;
+    for p in npriv {
+        dt = now.saturating_sub(npriv[p].dhcp_t);
+        tries = npriv[p].dhcp_tries;
+        offer = npriv[p].offer;
+        server = npriv[p].server;
+    }
+    if (dhcp == 1 || dhcp == 2) && dt > f * 2 {
+        if tries < 6 {
+            if dhcp == 1 { dhcp_send(1, 0, 0); } else { dhcp_send(3, offer, server); }
+        } else {
+            critical { for s in nets { nets[s].dhcp = 0; } }
+            let mut term: Option<Id<terms>> = None;
+            for p in npriv { term = npriv[p].dterm; }
+            let mut t = tnew();
+            tput(&mut t, "dhcp: no answer");
+            answer(term, None, &t, true);
+        }
+    }
+    ping_tick(now, f);
+    // DNS の再送 / DNS retries
+    let mut dnt: u64 = 0;
+    let mut dtries: u32 = 0;
+    let mut dterm: Option<Id<terms>> = None;
+    let mut dtab: Option<Id<tabs>> = None;
+    for p in npriv {
+        dnt = npriv[p].dns_t;
+        dtries = npriv[p].dns_tries;
+        dterm = npriv[p].dns_term;
+        dtab = npriv[p].dns_tab;
+    }
+    if dnt != 0 && now.saturating_sub(dnt) > f * 2 {
+        if dtries < 3 { dns_send(); } else {
+            for p in npriv { npriv[p].dns_t = 0; }
+            let mut t = tnew();
+            tput(&mut t, "dns: no answer");
+            answer(dterm, dtab, &t, true);
+        }
+    }
+    // TCP の再送 / TCP retransmission
+    let mut st: u32 = 0;
+    let mut tt: u64 = 0;
+    let mut ttries: u32 = 0;
+    let mut hterm: Option<Id<terms>> = None;
+    let mut htab: Option<Id<tabs>> = None;
+    for p in npriv {
+        st = npriv[p].tcp_state;
+        tt = npriv[p].tcp_t;
+        ttries = npriv[p].tcp_tries;
+        hterm = npriv[p].hterm;
+        htab = npriv[p].htab;
+    }
+    if st == T_SYN && now.saturating_sub(tt) > f {
+        if ttries < 4 {
+            for p in npriv { npriv[p].tcp_tries += 1; }
+            tcp_seg(TF_SYN, 0, true);
+        } else {
+            for p in npriv { npriv[p].tcp_state = T_CLOSED; }
+            let mut t = tnew();
+            tput(&mut t, "http: connection timed out");
+            answer(hterm, htab, &t, true);
+        }
+    }
+    if st == T_EST && now.saturating_sub(tt) > f * 20 {
+        for p in npriv { npriv[p].tcp_state = T_CLOSED; }
+        let mut t = tnew();
+        tput(&mut t, "\n[http: no more data for 20 s, closed]");
+        answer(hterm, htab, &t, true);
+    }
+}
+
+// ping: 1 秒に 1 回送る。答えが来ないまま 1 秒たてば時間切れ。最後の 1 つから 1 秒後にまとめを出す
+// ping: one request per second; no answer within the second is a timeout; the summary comes one second after the last
+fn ping_tick(now: u64, f: u64) {
+    let mut active = false;
+    let mut last: u64 = 0;
+    let mut left: u64 = 0;
+    let mut waiting = false;
+    let mut seq: u16 = 0;
+    let mut sent: u32 = 0;
+    let mut got: u32 = 0;
+    let mut term: Option<Id<terms>> = None;
+    for p in npriv {
+        active = npriv[p].ping_active;
+        last = npriv[p].ping_t;
+        left = npriv[p].ping_left;
+        waiting = npriv[p].ping_wait;
+        seq = npriv[p].ping_seq;
+        sent = npriv[p].ping_sent;
+        got = npriv[p].ping_ok;
+        term = npriv[p].pterm;
+    }
+    if !active { return; }
+    if last != 0 && now.saturating_sub(last) < f { return; }
+    if waiting {
+        let mut t = tnew();
+        tput(&mut t, "  seq=");
+        tnum(&mut t, seq as u64);
+        tput(&mut t, ": no answer (timeout)");
+        answer(term, None, &t, false);
+        for p in npriv { npriv[p].ping_wait = false; }
+    }
+    if left > 0 {
+        for p in npriv {
+            npriv[p].ping_left = left - 1;
+            npriv[p].ping_wait = true;
+        }
+        ping_send();
+    } else {
+        for p in npriv { npriv[p].ping_active = false; }
+        let mut t = tnew();
+        tnum(&mut t, sent as u64);
+        tput(&mut t, " sent, ");
+        tnum(&mut t, got as u64);
+        tput(&mut t, " received");
+        if sent > got { tput(&mut t, ", "); tnum(&mut t, (sent - got) as u64); tput(&mut t, " lost"); }
+        answer(term, None, &t, true);
+    }
+}
+
+// ───── コア 0 側: コマンド / core 0: commands ─────
+fn net_ip() -> u32 { my_ip() }
+
+fn net_has_nic() -> bool {
+    let mut v = false;
+    critical { for n in nets { v = nets[n].nic; } }
+    v
+}
+
+fn net_core_ok(t: Option<Id<terms>>) -> bool {
+    if cpu_count() >= 3 { return true; }
+    if let Some(tt) = t { term_puts(tt, "net: networking runs on core 2 (this machine started fewer cores)\n"); }
+    false
+}
+
+fn net_request(t: Id<terms>, kind: u32, ip: u32, n: u64) {
+    if !net_core_ok(Some(t)) { return; }
+    if let Some(v) = terms.get_mut(t) { v.busy = true; }
+    netq.send(own NetReq { kind: kind, term: Some(t), tab: None, ip: ip, port: 0, n: n, buf: [0; 128], blen: 0 });
+}
+
+fn net_request_none(kind: u32) {
+    if !net_core_ok(None) { return; }
+    netq.send(own NetReq { kind: kind, term: None, tab: None, ip: 0, port: 0, n: 0, buf: [0; 128], blen: 0 });
+    toast("network: request sent to core 2");
+}
+
+fn net_dns(t: Id<terms>, line: &[u8; 160], a: &Args) {
+    if !net_core_ok(Some(t)) { return; }
+    let mut r = own NetReq { kind: NET_DNS, term: Some(t), tab: None, ip: 0, port: 0, n: 0, buf: [0; 128], blen: 0 };
+    let l = min(a.l[1], 127);
+    for k in 0..l { r.buf[k as usize] = line[(a.s[1] + k) as usize]; }
+    r.blen = l;
+    if let Some(v) = terms.get_mut(t) { v.busy = true; }
+    netq.send(r);
+}
+
+// http a.b.c.d[:port] [/path]  か  http name[:port] [/path] / http host[:port] [/path]
+fn net_http(t: Id<terms>, line: &[u8; 160], a: &Args) {
+    if !net_core_ok(Some(t)) { return; }
+    let mut host: [u8; 128] = [0; 128];
+    let mut hl: u32 = 0;
+    let mut port: u32 = 80;
+    let s = a.s[1];
+    let l = a.l[1];
+    let mut i: u32 = 0;
+    // http:// を飛ばす / skip http://
+    if l > 7 && line[s as usize] == 104 && line[(s + 4) as usize] == 58 { i = 7; }
+    while i < l && line[(s + i) as usize] != 58 && line[(s + i) as usize] != 47 && hl < 63 {
+        host[hl as usize] = line[(s + i) as usize];
+        hl += 1;
+        i += 1;
+    }
+    if i < l && line[(s + i) as usize] == 58 {
+        i += 1;
+        let mut p: u32 = 0;
+        while i < l && line[(s + i) as usize] >= 48 && line[(s + i) as usize] <= 57 {
+            p = min(p * 10 + (line[(s + i) as usize] - 48) as u32, 65535);
+            i += 1;
+        }
+        if p > 0 { port = p; }
+    }
+    let mut r = own NetReq { kind: NET_HTTP, term: Some(t), tab: None, ip: 0, port: port, n: 0, buf: [0; 128], blen: hl };
+    for k in 0..hl { r.buf[k as usize] = host[k as usize]; }
+    // パス: 同じ語の残り、なければ次の語 / the path: the rest of this word, else the next word
+    let mut pl: u32 = 0;
+    while i < l && pl < 64 {
+        r.buf[(64 + pl) as usize] = line[(s + i) as usize];
+        pl += 1;
+        i += 1;
+    }
+    if pl == 0 && a.n >= 3 {
+        for k in 0..min(a.l[2], 64) {
+            r.buf[(64 + k) as usize] = line[(a.s[2] + k) as usize];
+            pl += 1;
+        }
+    }
+    r.n = pl as u64;
+    // 名前が IPv4 ならそのまま / a literal IPv4 address is used directly
+    let mut tmp: [u8; 160] = [0; 160];
+    for k in 0..hl { tmp[k as usize] = host[k as usize]; }
+    let one = Args { s: [0, 0, 0, 0, 0, 0, 0, 0], l: [hl, 0, 0, 0, 0, 0, 0, 0], n: 1 };
+    r.ip = arg_ip(&tmp, &one, 0);
+    if let Some(v) = terms.get_mut(t) { v.busy = true; }
+    netq.send(r);
+}
+
+// ブラウザのタブから（core 0） / from a browser tab (core 0)
+fn net_fetch(tab: Id<tabs>, url: &[u8; 128], ulen: u32) -> bool {
+    if cpu_count() < 3 { return false; }
+    let mut line: [u8; 160] = [0; 160];
+    let mut n: u32 = 5;
+    line[0] = 104;
+    line[1] = 116;
+    line[2] = 116;
+    line[3] = 112;
+    line[4] = 32;
+    for k in 0..min(ulen, 150) {
+        line[n as usize] = url[k as usize];
+        n += 1;
+    }
+    let a = split_args(&line, n);
+    if a.n < 2 { return false; }
+    // net_http と同じ組み立てを、端末ではなくタブ宛てに / the same as net_http, addressed to a tab
+    let mut host: [u8; 128] = [0; 128];
+    let mut hl: u32 = 0;
+    let mut port: u32 = 80;
+    let s = a.s[1];
+    let l = a.l[1];
+    let mut i: u32 = 0;
+    if l > 7 && line[s as usize] == 104 && line[(s + 4) as usize] == 58 { i = 7; }
+    while i < l && line[(s + i) as usize] != 58 && line[(s + i) as usize] != 47 && hl < 63 {
+        host[hl as usize] = line[(s + i) as usize];
+        hl += 1;
+        i += 1;
+    }
+    if i < l && line[(s + i) as usize] == 58 {
+        i += 1;
+        let mut p: u32 = 0;
+        while i < l && line[(s + i) as usize] >= 48 && line[(s + i) as usize] <= 57 {
+            p = min(p * 10 + (line[(s + i) as usize] - 48) as u32, 65535);
+            i += 1;
+        }
+        if p > 0 { port = p; }
+    }
+    let mut r = own NetReq { kind: NET_HTTP, term: None, tab: Some(tab), ip: 0, port: port, n: 0, buf: [0; 128], blen: hl };
+    for k in 0..hl { r.buf[k as usize] = host[k as usize]; }
+    let mut pl: u32 = 0;
+    while i < l && pl < 64 {
+        r.buf[(64 + pl) as usize] = line[(s + i) as usize];
+        pl += 1;
+        i += 1;
+    }
+    r.n = pl as u64;
+    let mut tmp: [u8; 160] = [0; 160];
+    for k in 0..hl { tmp[k as usize] = host[k as usize]; }
+    let one = Args { s: [0, 0, 0, 0, 0, 0, 0, 0], l: [hl, 0, 0, 0, 0, 0, 0, 0], n: 1 };
+    r.ip = arg_ip(&tmp, &one, 0);
+    netq.send(r);
+    true
+}
+
+fn net_status(t: Id<terms>) {
+    let mut o = tnew();
+    let mut o2 = tnew();
+    let mut o3 = tnew();
+    critical {
+        for s in nets {
+            if !nets[s].nic {
+                tput(&mut o, if nets[s].model == 9 { "network card: present but not supported (Chrox 1.0 drives Intel e1000 / e1000e) " } else { "no network card found" });
+                if nets[s].devid != 0 { thex(&mut o, nets[s].devid as u64, 8); }
+            } else {
+                tput(&mut o, if nets[s].model == 2 { "e1000e (82574L)" } else { "e1000 (8254x)" });
+                tput(&mut o, "  MAC ");
+                for k in 0..6 {
+                    thex(&mut o, nets[s].mac[k] as u64, 2);
+                    if k < 5 { tbyte(&mut o, 58); }
+                }
+                tput(&mut o, if nets[s].link { "  link up" } else { "  link down" });
+                tput(&mut o2, "IPv4 ");
+                if nets[s].ip == 0 { tput(&mut o2, "(none: dhcp)"); } else {
+                    tip(&mut o2, nets[s].ip);
+                    tput(&mut o2, "  mask ");
+                    tip(&mut o2, nets[s].mask);
+                    tput(&mut o2, "  gateway ");
+                    tip(&mut o2, nets[s].gw);
+                    tput(&mut o2, "  dns ");
+                    tip(&mut o2, nets[s].dns);
+                }
+                tput(&mut o3, "rx ");
+                tnum(&mut o3, nets[s].rx);
+                tput(&mut o3, " / tx ");
+                tnum(&mut o3, nets[s].tx);
+                tput(&mut o3, " frames;  firewall ");
+                tput(&mut o3, if nets[s].fw { "on" } else { "OFF" });
+                tput(&mut o3, ": passed ");
+                tnum(&mut o3, nets[s].pass);
+                tput(&mut o3, ", dropped ");
+                tnum(&mut o3, nets[s].drop);
+                tput(&mut o3, ", connections ");
+                tnum(&mut o3, nets[s].conns as u64);
+            }
+        }
+    }
+    term_line(t, &o);
+    if o2.n > 0 { term_line(t, &o2); }
+    if o3.n > 0 { term_line(t, &o3); }
+}
+
+fn fw_command(t: Id<terms>, line: &[u8; 160], a: &Args) {
+    if arg_is(line, a, 1, "on") { fw_set(true); term_puts(t, "firewall: on (inbound only for our own connections and allowed ports)\n"); return; }
+    if arg_is(line, a, 1, "off") { fw_set(false); term_puts(t, "firewall: OFF (every IPv4 frame for this host passes; malformed frames are still dropped)\n"); return; }
+    if arg_is(line, a, 1, "allow") || arg_is(line, a, 1, "deny") {
+        let p = arg_num(line, a, 2, 0);
+        if p == 0 || p > 65535 { term_puts(t, "fw: usage: fw allow <port> | fw deny <port>\n"); return; }
+        let allow = arg_is(line, a, 1, "allow");
+        critical {
+            for s in nets {
+                if allow {
+                    if nets[s].nallow < 8 {
+                        let k = nets[s].nallow as usize;
+                        nets[s].allow[k] = p as u16;
+                        nets[s].nallow += 1;
+                    }
+                } else {
+                    let mut k: u32 = 0;
+                    while k < nets[s].nallow {
+                        if nets[s].allow[k as usize] == p as u16 {
+                            let last = nets[s].nallow - 1;
+                            nets[s].allow[k as usize] = nets[s].allow[last as usize];
+                            nets[s].nallow = last;
+                        } else {
+                            k += 1;
+                        }
+                    }
+                }
+            }
+        }
+        term_puts(t, if allow { "fw: port allowed for inbound TCP / UDP\n" } else { "fw: port removed\n" });
+        return;
+    }
+    if arg_is(line, a, 1, "ping") {
+        let on = arg_is(line, a, 2, "on");
+        critical { for s in nets { nets[s].ping_in = on; } }
+        term_puts(t, if on { "fw: answering ping\n" } else { "fw: ping requests dropped\n" });
+        return;
+    }
+    let mut o = tnew();
+    let mut o2 = tnew();
+    critical {
+        for s in nets {
+            tput(&mut o, "firewall ");
+            tput(&mut o, if nets[s].fw { "on" } else { "OFF" });
+            tput(&mut o, ": passed ");
+            tnum(&mut o, nets[s].pass);
+            tput(&mut o, ", dropped ");
+            tnum(&mut o, nets[s].drop);
+            tput(&mut o, " (unsolicited ");
+            tnum(&mut o, nets[s].drop_unsol);
+            tput(&mut o, ", malformed ");
+            tnum(&mut o, nets[s].drop_bad);
+            tput(&mut o, ", ping ");
+            tnum(&mut o, nets[s].drop_ping);
+            tput(&mut o, "), connections ");
+            tnum(&mut o, nets[s].conns as u64);
+            tput(&mut o2, "allowed inbound ports:");
+            for k in 0..nets[s].nallow {
+                tbyte(&mut o2, 32);
+                tnum(&mut o2, nets[s].allow[k as usize] as u64);
+            }
+            if nets[s].nallow == 0 { tput(&mut o2, " none"); }
+            tput(&mut o2, ";  ping ");
+            tput(&mut o2, if nets[s].ping_in { "answered" } else { "dropped" });
+        }
+    }
+    term_line(t, &o);
+    term_line(t, &o2);
+}
+
+fn net_summary(t: &mut Txt) {
+    critical {
+        for s in nets {
+            if !nets[s].nic {
+                tput(t, "no supported NIC");
+            } else {
+                if nets[s].ip != 0 { tip(t, nets[s].ip); } else { tput(t, "no address"); }
+                tput(t, ", rx ");
+                tnum(t, nets[s].rx);
+                tput(t, " tx ");
+                tnum(t, nets[s].tx);
+                tput(t, ", fw drop ");
+                tnum(t, nets[s].drop);
+            }
+        }
+    }
+}
+
+// ───── ネットワークのアプリ / the network app ─────
+fn netapp_draw(r: &Rect) {
+    fill(r.x, r.y, r.w, r.h, C_PANEL);
+    let x = r.x + 20;
+    let mut y = r.y + 14;
+    let mut have = false;
+    let mut l1 = tnew();
+    let mut l2 = tnew();
+    let mut l3 = tnew();
+    let mut l4 = tnew();
+    let mut l5 = tnew();
+    let mut fw = true;
+    critical {
+        for s in nets {
+            have = nets[s].nic;
+            fw = nets[s].fw;
+            tput(&mut l1, if nets[s].model == 2 { "Intel 82574L (e1000e)" } else if nets[s].model == 1 { "Intel 8254x (e1000)" } else if nets[s].model == 9 { "unsupported card" } else { "none" });
+            for k in 0..6 {
+                thex(&mut l2, nets[s].mac[k] as u64, 2);
+                if k < 5 { tbyte(&mut l2, 58); }
+            }
+            if nets[s].ip != 0 {
+                tip(&mut l3, nets[s].ip);
+                tput(&mut l3, " / ");
+                tip(&mut l3, nets[s].mask);
+                tput(&mut l4, "gateway ");
+                tip(&mut l4, nets[s].gw);
+                tput(&mut l4, "   dns ");
+                tip(&mut l4, nets[s].dns);
+            } else {
+                tput(&mut l3, if nets[s].dhcp == 0 { "no address" } else { "DHCP in progress ..." });
+            }
+            tput(&mut l5, "passed ");
+            tnum(&mut l5, nets[s].pass);
+            tput(&mut l5, ", dropped ");
+            tnum(&mut l5, nets[s].drop);
+            tput(&mut l5, " (unsolicited ");
+            tnum(&mut l5, nets[s].drop_unsol);
+            tput(&mut l5, ", malformed ");
+            tnum(&mut l5, nets[s].drop_bad);
+            tput(&mut l5, "), connections ");
+            tnum(&mut l5, nets[s].conns as u64);
+        }
+    }
+    label_value(x, y, "network card", &l1);
+    y += 24;
+    if have {
+        label_value(x, y, "MAC", &l2);
+        y += 24;
+        label_value(x, y, "IPv4", &l3);
+        y += 24;
+        if l4.n > 0 { label_value(x, y, "", &l4); }
+        y += 34;
+        text(x, y, "Stateful firewall at the NIC (core 2)", C_TEXT);
+        y += 24;
+        draw_txt(x + 10, y, &l5, C_MUTED);
+        y += 34;
+        button(x, y, 170, if fw { "Firewall: on" } else { "Firewall: off" }, fw);
+        button(x + 180, y, 170, "Renew DHCP", false);
+        button(x + 360, y, 200, "Ping gateway", false);
+        y += 44;
+        let mut s = tnew();
+        net_summary(&mut s);
+        draw_txt(x, y, &s, C_MUTED);
+    } else {
+        y += 10;
+        text(x, y, "Chrox 1.0 drives Intel e1000 / e1000e cards (QEMU: -nic user,model=e1000).", C_MUTED);
+        y += 22;
+        text(x, y, "Wi-Fi, Realtek and Intel I219 / I225 cards are not supported yet.", C_MUTED);
+    }
+}
+
+fn netapp_click(x: i32, y: i32) {
+    if net_has_nic() {
+        if hit(x, y, 20, 178, 170, 28) { fw_set(!fw_enabled()); }
+        if hit(x, y, 200, 178, 170, 28) { net_request_none(NET_DHCP); }
+        if hit(x, y, 380, 178, 200, 28) {
+            let mut gw: u32 = 0;
+            critical { for s in nets { gw = nets[s].gw; } }
+            if gw != 0 && cpu_count() >= 3 {
+                netq.send(own NetReq { kind: NET_PING, term: None, tab: None, ip: gw, port: 0, n: 3, buf: [0; 128], blen: 0 });
+                toast("ping: 3 requests to the gateway");
+            } else {
+                toast("no gateway yet");
+            }
+        }
+    }
+    dirty_app(APP_NET);
+}

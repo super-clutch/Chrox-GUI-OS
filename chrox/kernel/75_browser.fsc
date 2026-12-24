@@ -1,0 +1,1023 @@
+// ───────────── 75_browser.fsc — Chrox 1.0: browser (tabs, HTTP through core 2, HTML as text) ─────────────
+// SPDX-License-Identifier: Apache-2.0
+//
+// タブは arena の要素（世代つきの Id）。ページはコア 2 の TCP で取り、届いたバイト列は信頼しない（長さはすべて上限つき、
+// HTML は小さな状態機械で文字と見出し・リンク・箇条書きだけにする）。JavaScript はタブごとに [JS: OFF] が既定。
+// この版には JavaScript エンジンも TLS もない: ON にしてもスクリプトは実行されず、https:// は断る（正直に表示する）。
+// Tabs are arena elements (generation-tagged Ids). Pages come over the TCP of core 2; nothing received is trusted (every
+// length is capped; HTML goes through a small state machine that keeps only text, headings, links and list items).
+// JavaScript is [JS: OFF] per tab by default. This build has no JavaScript engine and no TLS: switching JS on runs no
+// script, and https:// is refused (and says so).
+
+struct Tab { url: [u8; 128], ulen: u32, prev: [u8; 128], plen: u32, title: [u8; 96], tlen: u32,
+             raw: [u8; 16384], rlen: u32, text: [u8; 12288], xlen: u32, links: [u8; 2560], nlinks: u32,
+             state: u32, status: u32, js: bool, scripts: u32, scroll: i32, note: [u8; 120], nlen: u32, cut: bool }
+shared arena tabs: Tab[8];
+
+// 画面の状態（今のタブ、URL 欄、リンクの当たり判定） / screen state (current tab, URL field, link hit boxes)
+struct BState { cur: Option<Id<tabs>>, edit: bool, fresh: bool, nbox: u32, bx: [i32; 64], by: [i32; 64], bw: [i32; 64], bl: [u32; 64],
+                lines: i32 }
+shared arena bstate: BState[1];
+
+const B_IDLE: u32 = 0;
+const B_LOADING: u32 = 1;
+const B_DONE: u32 = 2;
+const B_ERROR: u32 = 3;
+
+// 本文の印（UTF-8 には現れない制御文字） / markers in the rendered text (control bytes that UTF-8 text never uses here)
+const M_HEAD: u8 = 1;
+const M_LINK: u8 = 2;
+const M_END: u8 = 3;
+
+fn browser_init() {
+    bstate.alloc(BState { cur: None, edit: true, fresh: true, nbox: 0, bx: [0; 64], by: [0; 64], bw: [0; 64], bl: [0; 64], lines: 0 });
+}
+
+fn cur_tab() -> Option<Id<tabs>> {
+    let mut c: Option<Id<tabs>> = None;
+    for b in bstate { c = bstate[b].cur; }
+    if let Some(t) = c {
+        if let Some(_v) = tabs.get(t) { return Some(t); }
+    }
+    // 消えていれば残っている最初のタブ / gone: the first remaining tab
+    let mut first: Option<Id<tabs>> = None;
+    for t in tabs {
+        if first.is_none() { first = Some(t); }
+    }
+    for b in bstate { bstate[b].cur = first; }
+    first
+}
+
+fn tab_new() -> Option<Id<tabs>> {
+    if tabs.len() >= 8 {
+        toast("browser: 8 tabs at most");
+        return None;
+    }
+    let t = tabs.alloc(Tab { url: [0; 128], ulen: 0, prev: [0; 128], plen: 0, title: [0; 96], tlen: 0,
+                             raw: [0; 16384], rlen: 0, text: [0; 12288], xlen: 0, links: [0; 2560], nlinks: 0,
+                             state: B_IDLE, status: 0, js: false, scripts: 0, scroll: 0, note: [0; 120], nlen: 0, cut: false });
+    if let Some(id) = t {
+        for b in bstate {
+            bstate[b].cur = Some(id);
+            bstate[b].edit = true;
+            bstate[b].fresh = true;
+        }
+        show_home(id);
+    }
+    t
+}
+
+fn browser_opened() {
+    if tabs.len() == 0 { tab_new(); }
+}
+
+// ───── 書き出しの小道具 / writing helpers ─────
+fn set_url(t: Id<tabs>, s: Str) {
+    if let Some(v) = tabs.get_mut(t) {
+        v.url = [0; 128];
+        let n = min(s.len(), 127);
+        for i in 0..n { v.url[i] = s.byte(i); }
+        v.ulen = n as u32;
+    }
+}
+
+fn set_note(t: Id<tabs>, s: Str) {
+    if let Some(v) = tabs.get_mut(t) {
+        v.note = [0; 120];
+        let n = min(s.len(), 119);
+        for i in 0..n { v.note[i] = s.byte(i); }
+        v.nlen = n as u32;
+    }
+}
+
+fn raw_put(t: Id<tabs>, s: Str) {
+    if let Some(v) = tabs.get_mut(t) {
+        for i in 0..s.len() {
+            if v.rlen < 16384 {
+                v.raw[v.rlen as usize] = s.byte(i);
+                v.rlen += 1;
+            }
+        }
+    }
+}
+
+// 組み込みのページ（HTML を同じ道で描く） / built-in pages (drawn through the same HTML path)
+fn show_home(t: Id<tabs>) {
+    set_url(t, "about:home");
+    if let Some(v) = tabs.get_mut(t) {
+        v.rlen = 0;
+        v.state = B_DONE;
+        v.status = 200;
+        v.scroll = 0;
+    }
+    raw_put(t, "HTTP/1.0 200 OK\r\nContent-Type: text/html\r\n\r\n<title>Chrox</title><h1>Chrox 1.0 browser</h1>");
+    raw_put(t, "<p>Pages are fetched over the TCP/IP stack of Chrox (core 2) and shown as text: headings, paragraphs, lists and links.</p>");
+    raw_put(t, "<p>JavaScript is OFF in every tab. This build has no JavaScript engine (QuickJS is not bundled), so scripts never run.</p>");
+    raw_put(t, "<p>https:// needs TLS 1.3, which Chrox 1.0 does not implement yet. Use http:// addresses. YouTube needs HTTPS, JavaScript and video codecs, so it does not work yet.</p>");
+    raw_put(t, "<h2>Try</h2><ul><li><a href=\"http://example.com/\">http://example.com/</a></li><li><a href=\"http://neverssl.com/\">http://neverssl.com/</a></li>");
+    raw_put(t, "<li><a href=\"http://10.0.2.2:8080/\">http://10.0.2.2:8080/</a> (the host, in QEMU)</li></ul>");
+    raw_put(t, "<p>Keys: Enter opens the address, PgUp / PgDn scroll, Ctrl+T new tab, Ctrl+W close tab, Ctrl+L address bar.</p>");
+    render_page(t);
+    set_note(t, "about:home");
+}
+
+fn show_error(t: Id<tabs>, title: Str, body: Str) {
+    if let Some(v) = tabs.get_mut(t) {
+        v.rlen = 0;
+        v.state = B_ERROR;
+        v.scroll = 0;
+    }
+    raw_put(t, "HTTP/1.0 200 OK\r\n\r\n<title>");
+    raw_put(t, title);
+    raw_put(t, "</title><h1>");
+    raw_put(t, title);
+    raw_put(t, "</h1><p>");
+    raw_put(t, body);
+    raw_put(t, "</p><p><a href=\"about:home\">Back to the start page</a></p>");
+    render_page(t);
+    if let Some(v) = tabs.get_mut(t) { v.state = B_ERROR; }
+    set_note(t, title);
+}
+
+// ───── 移動 / navigation ─────
+fn starts(b: &[u8; 128], n: u32, s: Str) -> bool {
+    if (n as usize) < s.len() { return false; }
+    for i in 0..s.len() {
+        if lower8(b[i]) != s.byte(i) { return false; }
+    }
+    true
+}
+
+fn contains(b: &[u8; 128], n: u32, s: Str) -> bool {
+    let m = s.len() as u32;
+    if n < m { return false; }
+    for i in 0..(n - m + 1) {
+        let mut ok = true;
+        for k in 0..m {
+            if lower8(b[(i + k) as usize]) != s.byte(k as usize) { ok = false; }
+        }
+        if ok { return true; }
+    }
+    false
+}
+
+fn navigate(t: Id<tabs>, u: &[u8; 128], n: u32) {
+    // 前のアドレスを覚える / remember the previous address
+    if let Some(v) = tabs.get_mut(t) {
+        if v.ulen > 0 && !(v.ulen == n && v.url == *u) {
+            v.prev = v.url;
+            v.plen = v.ulen;
+        }
+        v.url = *u;
+        v.ulen = n;
+        v.scroll = 0;
+        v.scripts = 0;
+        v.title = [0; 96];
+        v.tlen = 0;
+    }
+    if n == 0 { return; }
+    if starts(u, n, "about:") {
+        show_home(t);
+        return;
+    }
+    if starts(u, n, "https://") {
+        show_error(t, "HTTPS is not available", "This page needs TLS 1.3. Chrox 1.0 has no TLS yet (no certificates are checked, so nothing is sent). Use an http:// address.");
+        return;
+    }
+    if contains(u, n, "youtube.com") || contains(u, n, "youtu.be") {
+        show_error(t, "YouTube is not available", "YouTube needs HTTPS (TLS 1.3), a JavaScript engine and video decoders. Chrox 1.0 has none of these yet.");
+        return;
+    }
+    // http:// を補う / add http://
+    let mut full: [u8; 128] = [0; 128];
+    let mut fl: u32 = 0;
+    if !starts(u, n, "http://") {
+        let pre: Str = "http://";
+        for i in 0..pre.len() {
+            full[fl as usize] = pre.byte(i);
+            fl += 1;
+        }
+    }
+    for i in 0..n {
+        if fl < 127 {
+            full[fl as usize] = u[i as usize];
+            fl += 1;
+        }
+    }
+    if let Some(v) = tabs.get_mut(t) {
+        v.url = full;
+        v.ulen = fl;
+        v.rlen = 0;
+        v.xlen = 0;
+        v.nlinks = 0;
+        v.cut = false;
+        v.state = B_LOADING;
+        v.status = 0;
+    }
+    set_note(t, "connecting ...");
+    for b in bstate { bstate[b].edit = false; }
+    if !net_fetch(t, &full, fl) {
+        show_error(t, "No network", "Networking runs on core 2 and needs an Intel e1000 / e1000e card (QEMU: -nic user,model=e1000).");
+    }
+    dirty_app(APP_BROWSER);
+}
+
+// リンク k の行き先を、今のアドレスを基準に組み立てる / resolve link k against the current address
+fn follow(t: Id<tabs>, k: u32) {
+    let mut href: [u8; 80] = [0; 80];
+    let mut base: [u8; 128] = [0; 128];
+    let mut bl: u32 = 0;
+    if let Some(v) = tabs.get(t) {
+        for i in 0..80 { href[i] = v.links[(k * 80 + i) as usize]; }
+        base = v.url;
+        bl = v.ulen;
+    }
+    let mut hl: u32 = 0;
+    while hl < 80 && href[hl as usize] != 0 { hl += 1; }
+    let mut out: [u8; 128] = [0; 128];
+    let mut ol: u32 = 0;
+    let abs = hl >= 5 && (lower8(href[0]) == 104 && lower8(href[1]) == 116 && lower8(href[2]) == 116 && lower8(href[3]) == 112)
+        || (hl >= 6 && lower8(href[0]) == 97 && lower8(href[1]) == 98 && lower8(href[2]) == 111);
+    if abs {
+        for i in 0..hl {
+            out[ol as usize] = href[i as usize];
+            ol += 1;
+        }
+    } else {
+        // スキームとホストの終わり（最初の / の位置、"http://" の後ろから） / where scheme + host end
+        let mut host_end = bl;
+        let mut i: u32 = 7;
+        while i < bl {
+            if base[i as usize] == 47 {
+                host_end = i;
+                break;
+            }
+            i += 1;
+        }
+        let mut keep = host_end;
+        if hl > 0 && href[0] != 47 {
+            // 相対: 今のパスの最後の / まで / relative: up to the last / of the current path
+            let mut j = bl;
+            while j > host_end && base[(j - 1) as usize] != 47 { j -= 1; }
+            keep = if j > host_end { j } else { host_end };
+        }
+        for i2 in 0..keep {
+            if ol < 127 {
+                out[ol as usize] = base[i2 as usize];
+                ol += 1;
+            }
+        }
+        if hl > 0 && href[0] != 47 && (keep == host_end) && ol < 127 {
+            out[ol as usize] = 47;
+            ol += 1;
+        }
+        for i3 in 0..hl {
+            if ol < 127 {
+                out[ol as usize] = href[i3 as usize];
+                ol += 1;
+            }
+        }
+    }
+    // #… は落とす / drop the fragment
+    let mut e: u32 = 0;
+    while e < ol && out[e as usize] != 35 { e += 1; }
+    navigate(t, &out, e);
+}
+
+// ───── 受け取り（コア 0、net_drain から） / reception (core 0, from net_drain) ─────
+fn browser_feed(t: Id<tabs>, b: &[u8; 200], n: u64, done: bool, raw: bool) {
+    let mut alive = false;
+    if let Some(v) = tabs.get_mut(t) {
+        alive = true;
+        if raw {
+            for i in 0..min(n, 200) {
+                if v.rlen < 16384 {
+                    v.raw[v.rlen as usize] = b[i];
+                    v.rlen += 1;
+                } else {
+                    v.cut = true;
+                }
+            }
+        } else {
+            v.note = [0; 120];
+            let mut k: u32 = 0;
+            for i in 0..min(n, 119) {
+                let c = b[i];
+                if c != 10 && c != 91 && c != 93 {
+                    v.note[k as usize] = c;
+                    k += 1;
+                }
+            }
+            v.nlen = k;
+        }
+    }
+    if !alive { return; }
+    if done {
+        let mut got: u32 = 0;
+        if let Some(v) = tabs.get(t) { got = v.rlen; }
+        if got > 0 {
+            render_page(t);
+            if let Some(v) = tabs.get_mut(t) { v.state = B_DONE; }
+        } else {
+            let mut note: [u8; 120] = [0; 120];
+            if let Some(v) = tabs.get(t) { note = v.note; }
+            if let Some(v) = tabs.get_mut(t) { v.state = B_ERROR; }
+            if note[0] == 0 { set_note(t, "no answer"); }
+        }
+    }
+    dirty_app(APP_BROWSER);
+}
+
+// ───── HTTP と HTML / HTTP and HTML ─────
+fn tx_put(t: Id<tabs>, c: u8) {
+    if let Some(v) = tabs.get_mut(t) {
+        if v.xlen < 12287 {
+            v.text[v.xlen as usize] = c;
+            v.xlen += 1;
+        }
+    }
+}
+
+fn tx_last(t: Id<tabs>) -> u8 {
+    let mut c: u8 = 10;
+    if let Some(v) = tabs.get(t) {
+        if v.xlen > 0 { c = v.text[(v.xlen - 1) as usize]; }
+    }
+    c
+}
+
+// 改行（続けて 2 つまで） / a line break (two in a row at most)
+fn tx_nl(t: Id<tabs>, blank: bool) {
+    let mut a: u8 = 10;
+    let mut b: u8 = 10;
+    if let Some(v) = tabs.get(t) {
+        if v.xlen > 0 { a = v.text[(v.xlen - 1) as usize]; }
+        if v.xlen > 1 { b = v.text[(v.xlen - 2) as usize]; }
+    }
+    if a != 10 { tx_put(t, 10); }
+    if blank && !(a == 10 && b == 10) { tx_put(t, 10); }
+}
+
+// UTF-8 で 1 文字 / one character as UTF-8
+fn tx_cp(t: Id<tabs>, cp: u32) {
+    if cp < 0x80 { tx_put(t, cp as u8); }
+    else if cp < 0x800 {
+        tx_put(t, (0xc0 | (cp >> 6)) as u8);
+        tx_put(t, (0x80 | (cp & 63)) as u8);
+    } else if cp < 0x10000 {
+        tx_put(t, (0xe0 | (cp >> 12)) as u8);
+        tx_put(t, (0x80 | ((cp >> 6) & 63)) as u8);
+        tx_put(t, (0x80 | (cp & 63)) as u8);
+    } else {
+        tx_put(t, 63);
+    }
+}
+
+// raw[a..b) が s と（大文字小文字を区別せず）等しいか / raw[a..b) equals s, ignoring case
+fn raw_is(r: &[u8; 16384], a: u64, s: Str) -> bool {
+    if a + (s.len() as u64) > 16384 { return false; }
+    for i in 0..s.len() {
+        if lower8(r[a + (i as u64)]) != s.byte(i) { return false; }
+    }
+    true
+}
+
+// 見出し・本文を分けて、本文を HTML（または平文）として text へ / split headers and body, render the body into text
+fn render_page(t: Id<tabs>) {
+    let mut r: [u8; 16384] = [0; 16384];
+    let mut n: u64 = 0;
+    let mut js = false;
+    if let Some(v) = tabs.get(t) {
+        r = v.raw;
+        n = v.rlen as u64;
+        js = v.js;
+    }
+    if let Some(v) = tabs.get_mut(t) {
+        v.xlen = 0;
+        v.nlinks = 0;
+        v.scripts = 0;
+        v.links = [0; 2560];
+    }
+    // 状態行と見出し / status line and headers
+    let mut status: u32 = 0;
+    let mut hend: u64 = 0;
+    let mut chunked = false;
+    let mut plain = false;
+    if raw_is(&r, 0, "http/") {
+        let mut i: u64 = 0;
+        while i < n && r[i] != 32 { i += 1; }
+        while i < n && r[i] == 32 { i += 1; }
+        while i < n && r[i] >= 48 && r[i] <= 57 {
+            status = min(status * 10 + (r[i] - 48) as u32, 999);
+            i += 1;
+        }
+        let mut j: u64 = 0;
+        while j + 1 < n {
+            if r[j] == 10 && (r[j + 1] == 10 || (r[j + 1] == 13 && j + 2 < n && r[j + 2] == 10)) {
+                hend = if r[j + 1] == 10 { j + 2 } else { j + 3 };
+                break;
+            }
+            if (j == 0 || r[j - 1] == 10) && raw_is(&r, j, "transfer-encoding:") {
+                let mut k = j + 18;
+                while k + 7 < n && r[k] != 10 {
+                    if raw_is(&r, k, "chunked") { chunked = true; }
+                    k += 1;
+                }
+            }
+            if (j == 0 || r[j - 1] == 10) && raw_is(&r, j, "content-type:") {
+                let mut k = j + 13;
+                while k + 10 < n && r[k] != 10 {
+                    if raw_is(&r, k, "text/plain") { plain = true; }
+                    k += 1;
+                }
+            }
+            j += 1;
+        }
+        if hend == 0 { hend = n; }
+    }
+    if let Some(v) = tabs.get_mut(t) { v.status = status; }
+    // チャンク形式をほどく（長さは信頼しない） / undo chunked encoding (sizes are not trusted)
+    let mut body: [u8; 16384] = [0; 16384];
+    let mut bl: u64 = 0;
+    if chunked {
+        let mut i = hend;
+        while i < n {
+            let mut size: u64 = 0;
+            let mut any = false;
+            while i < n {
+                let c = r[i];
+                let d: u64 = if c >= 48 && c <= 57 { (c - 48) as u64 } else if c >= 97 && c <= 102 { (c - 87) as u64 } else if c >= 65 && c <= 70 { (c - 55) as u64 } else { 99 };
+                if d == 99 { break; }
+                size = min(size * 16 + d, 16384);
+                any = true;
+                i += 1;
+            }
+            while i < n && r[i] != 10 { i += 1; }
+            i += 1;
+            if !any || size == 0 { break; }
+            let mut k: u64 = 0;
+            while k < size && i < n {
+                if bl < 16384 {
+                    body[bl] = r[i];
+                    bl += 1;
+                }
+                i += 1;
+                k += 1;
+            }
+            while i < n && r[i] != 10 { i += 1; }
+            i += 1;
+        }
+    } else {
+        for i in hend..n {
+            body[bl] = r[i];
+            bl += 1;
+        }
+    }
+    if plain {
+        for i in 0..bl {
+            if body[i] != 13 { tx_put(t, body[i]); }
+        }
+        return;
+    }
+    html_text(t, &body, bl, js);
+}
+
+fn is_sp(c: u8) -> bool { c == 32 || c == 10 || c == 13 || c == 9 }
+
+// タグの名前が s か（< の次から） / is the tag name at i equal to s
+fn tag_is(b: &[u8; 16384], i: u64, n: u64, s: Str) -> bool {
+    let m = s.len() as u64;
+    if i + m > n { return false; }
+    for k in 0..m {
+        if lower8(b[i + k]) != s.byte(k as usize) { return false; }
+    }
+    i + m >= n || !((lower8(b[i + m]) >= 97 && lower8(b[i + m]) <= 122) || (b[i + m] >= 48 && b[i + m] <= 57))
+}
+
+fn html_text(t: Id<tabs>, b: &[u8; 16384], n: u64, js: bool) {
+    let mut i: u64 = 0;
+    let mut space = false;
+    let mut in_title = false;
+    let mut pre = false;
+    while i < n {
+        let c = b[i];
+        if c == 60 {
+            // タグ / a tag
+            let close = i + 1 < n && b[i + 1] == 47;
+            let ns = if close { i + 2 } else { i + 1 };
+            let mut e = ns;
+            while e < n && b[e] != 62 { e += 1; }
+            if i + 3 < n && b[i + 1] == 33 && b[i + 2] == 45 && b[i + 3] == 45 {
+                // <!-- ... -->
+                let mut k = i + 4;
+                while k + 2 < n && !(b[k] == 45 && b[k + 1] == 45 && b[k + 2] == 62) { k += 1; }
+                i = k + 3;
+                continue;
+            }
+            if !close && (tag_is(b, ns, n, "script") || tag_is(b, ns, n, "style")) {
+                let script = tag_is(b, ns, n, "script");
+                if script {
+                    if let Some(v) = tabs.get_mut(t) { v.scripts += 1; }
+                }
+                // 閉じタグまで飛ばす（スクリプトは決して実行しない） / skip to the closing tag (scripts never run)
+                let mut k = e;
+                while k + 2 < n && !(b[k] == 60 && b[k + 1] == 47 && (tag_is(b, k + 2, n, "script") || tag_is(b, k + 2, n, "style"))) { k += 1; }
+                while k < n && b[k] != 62 { k += 1; }
+                i = k + 1;
+                if script && js {
+                    tx_nl(t, false);
+                    let note: Str = "[script not run: no JavaScript engine in Chrox 1.0]";
+                    for q in 0..note.len() { tx_put(t, note.byte(q)); }
+                    tx_nl(t, false);
+                }
+                continue;
+            }
+            if tag_is(b, ns, n, "title") {
+                in_title = !close;
+            } else if tag_is(b, ns, n, "br") {
+                tx_put(t, 10);
+                space = false;
+            } else if tag_is(b, ns, n, "h1") || tag_is(b, ns, n, "h2") || tag_is(b, ns, n, "h3") || tag_is(b, ns, n, "h4") {
+                tx_nl(t, true);
+                if !close { tx_put(t, M_HEAD); }
+                space = false;
+            } else if tag_is(b, ns, n, "p") || tag_is(b, ns, n, "div") || tag_is(b, ns, n, "tr") || tag_is(b, ns, n, "table")
+                || tag_is(b, ns, n, "ul") || tag_is(b, ns, n, "ol") || tag_is(b, ns, n, "section") || tag_is(b, ns, n, "article")
+                || tag_is(b, ns, n, "header") || tag_is(b, ns, n, "footer") || tag_is(b, ns, n, "blockquote") || tag_is(b, ns, n, "h5")
+                || tag_is(b, ns, n, "h6") || tag_is(b, ns, n, "nav") || tag_is(b, ns, n, "form") || tag_is(b, ns, n, "hr") {
+                tx_nl(t, tag_is(b, ns, n, "p") || tag_is(b, ns, n, "table") || tag_is(b, ns, n, "hr"));
+                space = false;
+            } else if tag_is(b, ns, n, "pre") {
+                pre = !close;
+                tx_nl(t, true);
+            } else if tag_is(b, ns, n, "li") && !close {
+                tx_nl(t, false);
+                tx_cp(t, 0x30fb);
+                space = false;
+            } else if tag_is(b, ns, n, "td") || tag_is(b, ns, n, "th") {
+                if !close { tx_put(t, 32); }
+            } else if tag_is(b, ns, n, "a") {
+                if close {
+                    tx_put(t, M_END);
+                } else {
+                    // href="..." を探す / find href="..."
+                    let mut k = ns + 1;
+                    let mut found = false;
+                    while k + 5 < e {
+                        if raw_is_b(b, k, "href=") {
+                            found = true;
+                            break;
+                        }
+                        k += 1;
+                    }
+                    let mut li: u32 = 0xffff;
+                    if found {
+                        let mut s = k + 5;
+                        let q = if s < e && (b[s] == 34 || b[s] == 39) { b[s] } else { 0 };
+                        if q != 0 { s += 1; }
+                        let mut stop = s;
+                        while stop < e && ((q != 0 && b[stop] != q) || (q == 0 && !is_sp(b[stop]))) { stop += 1; }
+                        if let Some(v) = tabs.get_mut(t) {
+                            if v.nlinks < 32 && stop > s {
+                                li = v.nlinks;
+                                for z in 0..min(stop - s, 79) { v.links[(li as u64 * 80 + z) as usize] = b[s + z]; }
+                                v.nlinks += 1;
+                            }
+                        }
+                    }
+                    if li != 0xffff {
+                        if space { tx_put(t, 32); space = false; }
+                        tx_put(t, M_LINK);
+                        tx_put(t, (li + 48) as u8);
+                    }
+                }
+            }
+            i = e + 1;
+            continue;
+        }
+        if c == 38 {
+            // 文字参照 / character references
+            let mut e = i + 1;
+            while e < n && e < i + 10 && b[e] != 59 && !is_sp(b[e]) { e += 1; }
+            let mut cp: u32 = 0xffff_ffff;
+            if e < n && b[e] == 59 {
+                if raw_is_b(b, i, "&amp;") { cp = 38; }
+                else if raw_is_b(b, i, "&lt;") { cp = 60; }
+                else if raw_is_b(b, i, "&gt;") { cp = 62; }
+                else if raw_is_b(b, i, "&quot;") { cp = 34; }
+                else if raw_is_b(b, i, "&nbsp;") { cp = 32; }
+                else if raw_is_b(b, i, "&copy;") { cp = 0xa9; }
+                else if i + 2 < n && b[i + 1] == 35 {
+                    let hex = b[i + 2] == 120 || b[i + 2] == 88;
+                    let mut k = if hex { i + 3 } else { i + 2 };
+                    let mut v: u32 = 0;
+                    while k < e {
+                        let d = b[k];
+                        let dv: u32 = if d >= 48 && d <= 57 { (d - 48) as u32 } else if hex && lower8(d) >= 97 && lower8(d) <= 102 { (lower8(d) - 87) as u32 } else { 0 };
+                        v = min(v * (if hex { 16 } else { 10 }) + dv, 0x10ffff);
+                        k += 1;
+                    }
+                    cp = v;
+                }
+            }
+            if cp != 0xffff_ffff {
+                if in_title { title_cp(t, cp); } else {
+                    if space { tx_put(t, 32); space = false; }
+                    tx_cp(t, cp);
+                }
+                i = e + 1;
+                continue;
+            }
+        }
+        if in_title {
+            if !is_sp(c) || tx_title_len(t) > 0 { title_byte(t, if is_sp(c) { 32 } else { c }); }
+            i += 1;
+            continue;
+        }
+        if pre {
+            if c != 13 { tx_put(t, c); }
+        } else if is_sp(c) {
+            let last = tx_last(t);
+            if last != 10 && last != 32 { space = true; }
+        } else {
+            if space { tx_put(t, 32); space = false; }
+            tx_put(t, c);
+        }
+        i += 1;
+    }
+}
+
+fn raw_is_b(b: &[u8; 16384], a: u64, s: Str) -> bool {
+    if a + (s.len() as u64) > 16384 { return false; }
+    for i in 0..s.len() {
+        if lower8(b[a + (i as u64)]) != s.byte(i) { return false; }
+    }
+    true
+}
+
+fn tx_title_len(t: Id<tabs>) -> u32 { let mut n: u32 = 0; if let Some(v) = tabs.get(t) { n = v.tlen; } n }
+
+fn title_byte(t: Id<tabs>, c: u8) {
+    if let Some(v) = tabs.get_mut(t) {
+        if v.tlen < 95 {
+            v.title[v.tlen as usize] = c;
+            v.tlen += 1;
+        }
+    }
+}
+
+fn title_cp(t: Id<tabs>, cp: u32) {
+    if cp < 0x80 { title_byte(t, cp as u8); } else { title_byte(t, 63); }
+}
+
+// ───── 描画 / drawing ─────
+const B_TABS_H: i32 = 32;
+const B_BAR_H: i32 = 38;
+
+fn browser_draw(r: &Rect) {
+    fill(r.x, r.y, r.w, r.h, 0x00ffffff);
+    let cur = cur_tab();
+    // タブの帯 / the tab strip
+    fill(r.x, r.y, r.w, B_TABS_H, 0x00e6eaf1);
+    let mut x = r.x + 6;
+    for t in tabs {
+        let on = if let Some(c) = cur { c == t } else { false };
+        round_rect(x, r.y + 4, 170, B_TABS_H - 6, 6, if on { 0x00ffffff } else { 0x00d3d9e4 });
+        let mut name: [u8; 96] = [0; 96];
+        let mut nl: u32 = 0;
+        if tabs[t].tlen > 0 {
+            name = tabs[t].title;
+            nl = tabs[t].tlen;
+        } else {
+            for i in 0..min(tabs[t].ulen, 95) { name[i as usize] = tabs[t].url[i as usize]; }
+            nl = min(tabs[t].ulen, 95);
+        }
+        // 幅に収まるまで / fit the width
+        let mut k = nl as u64;
+        while k > 0 && bytes_width(&name, k) > 130 { k -= 1; }
+        draw_bytes(x + 10, r.y + 10, &name, k, C_TEXT);
+        text(x + 150, r.y + 10, "x", C_MUTED);
+        x += 176;
+    }
+    text(x + 6, r.y + 9, "+", C_TEXT);
+    // 道具の帯: 戻る・アドレス・JS / the toolbar: back, address, JS
+    let by = r.y + B_TABS_H;
+    fill(r.x, by, r.w, B_BAR_H, 0x00f6f7fa);
+    round_rect(r.x + 8, by + 6, 30, 26, 6, 0x00e2e7f0);
+    text(r.x + 18, by + 11, "<", C_TEXT);
+    let mut edit = false;
+    for b in bstate { edit = bstate[b].edit; }
+    let aw = r.w - 8 - 30 - 8 - 130 - 16;
+    round_rect(r.x + 46, by + 6, aw, 26, 6, if edit { 0x00ffffff } else { 0x00eef1f6 });
+    if edit { fill(r.x + 46, by + 30, aw, 2, C_ACCENT); }
+    let mut js = false;
+    if let Some(t) = cur {
+        if let Some(v) = tabs.get(t) {
+            js = v.js;
+            let mut k = v.ulen as u64;
+            let mut start: u64 = 0;
+            while bytes_width_from(&v.url, start, k) > aw - 20 && start < k { start += 1; }
+            let mut seg: [u8; 128] = [0; 128];
+            for i in start..k { seg[(i - start) as usize] = v.url[i as usize]; }
+            let w = draw_bytes(r.x + 54, by + 11, &seg, k - start, C_TEXT);
+            if edit { fill(r.x + 55 + w, by + 10, 2, 18, C_ACCENT); }
+            if k == 0 { k = 0; }
+        }
+    }
+    round_rect(r.x + r.w - 138, by + 6, 130, 26, 6, if js { C_WARN } else { 0x00e2e7f0 });
+    text(r.x + r.w - 128, by + 11, if js { "[JS: ON]" } else { "[JS: OFF]" }, if js { C_WHITE } else { C_TEXT });
+    // 本文 / the page
+    let py = by + B_BAR_H;
+    let ph = r.h - B_TABS_H - B_BAR_H - 24;
+    for b in bstate { bstate[b].nbox = 0; }
+    if let Some(t) = cur { page_draw(t, r.x + 16, py + 8, r.w - 32, ph - 8); }
+    // 状態の行 / the status line
+    let sy = r.y + r.h - 24;
+    fill(r.x, sy, r.w, 24, 0x00eef1f6);
+    let mut st = tnew();
+    if let Some(t) = cur {
+        if let Some(v) = tabs.get(t) {
+            if v.state == B_LOADING { tput(&mut st, "loading: "); }
+            if v.status != 0 && v.state == B_DONE {
+                tput(&mut st, "HTTP ");
+                tnum(&mut st, v.status as u64);
+                tput(&mut st, "  ");
+            }
+            for i in 0..min(v.nlen, 100) { tbyte(&mut st, v.note[i as usize]); }
+            if v.scripts > 0 {
+                tput(&mut st, "   ");
+                tnum(&mut st, v.scripts as u64);
+                tput(&mut st, if v.js { " script(s): not run (no engine)" } else { " script(s) blocked (JS OFF)" });
+            }
+            if v.cut { tput(&mut st, "   (page cut at 16 KiB)"); }
+        }
+    }
+    draw_txt(r.x + 10, sy + 4, &st, C_MUTED);
+}
+
+fn bytes_width_from(s: &[u8; 128], a: u64, b: u64) -> i32 {
+    let mut seg: [u8; 128] = [0; 128];
+    for i in a..b { seg[(i - a) as usize] = s[i as usize]; }
+    bytes_width(&seg, b - a)
+}
+
+// 本文を折り返して描く（スクロールは行単位） / draw the page with wrapping (scrolling by lines)
+fn page_draw(t: Id<tabs>, x0: i32, y0: i32, w: i32, h: i32) {
+    let mut tx: [u8; 12288] = [0; 12288];
+    let mut n: u64 = 0;
+    let mut scroll: i32 = 0;
+    if let Some(v) = tabs.get(t) {
+        tx = v.text;
+        n = v.xlen as u64;
+        scroll = v.scroll;
+    }
+    let lh: i32 = 20;
+    let mut line: i32 = 0;
+    let mut cx = x0;
+    let mut head = false;
+    let mut link: u32 = 0xffff;
+    let mut i: u64 = 0;
+    while i < n {
+        let c = tx[i];
+        if c == M_HEAD { head = true; i += 1; continue; }
+        if c == M_LINK && i + 1 < n {
+            link = (tx[i + 1] - 48) as u32;
+            i += 2;
+            continue;
+        }
+        if c == M_END { link = 0xffff; i += 1; continue; }
+        if c == 10 {
+            line += 1;
+            cx = x0;
+            head = false;
+            i += 1;
+            continue;
+        }
+        // 次の語の幅（空白か改行まで）。CJK は 1 文字ずつ折り返せる / width of the next word; CJK may break anywhere
+        let d = utf8_at(&tx, i, n);
+        let cp = (d & 0xffff_ffff) as u32;
+        let k = max(d >> 32, 1);
+        let cw = char_w(cp);
+        if c != 32 && cp < 0x3000 {
+            let mut j = i;
+            let mut ww: i32 = 0;
+            while j < n && tx[j] != 32 && tx[j] != 10 && tx[j] > 3 {
+                let dj = utf8_at(&tx, j, n);
+                let cj = (dj & 0xffff_ffff) as u32;
+                if cj >= 0x3000 { break; }
+                ww += char_w(cj);
+                j += max(dj >> 32, 1);
+            }
+            if cx + ww > x0 + w && cx > x0 && ww < w {
+                line += 1;
+                cx = x0;
+            }
+        } else if cx + cw > x0 + w {
+            line += 1;
+            cx = x0;
+        }
+        if c == 32 && cx == x0 {
+            i += k;
+            continue;
+        }
+        let row = line - scroll;
+        let y = y0 + row * lh;
+        if row >= 0 && y + lh <= y0 + h {
+            let col = if link != 0xffff { 0x001a5fd0 } else if head { C_ACCENT } else { C_TEXT };
+            draw_char(cx, y, cp, col);
+            if head { draw_char(cx + 1, y, cp, col); }
+            if link != 0xffff {
+                fill(cx, y + 17, cw, 1, col);
+                // 当たり判定の箱（同じ行で続けばつなぐ） / hit boxes (joined along a line)
+                for b in bstate {
+                    let nb = bstate[b].nbox;
+                    let last = if nb > 0 { nb - 1 } else { 0 };
+                    if nb > 0 && bstate[b].bl[last as usize] == link && bstate[b].by[last as usize] == y && bstate[b].bx[last as usize] + bstate[b].bw[last as usize] == cx {
+                        bstate[b].bw[last as usize] += cw;
+                    } else if nb < 64 {
+                        bstate[b].bx[nb as usize] = cx;
+                        bstate[b].by[nb as usize] = y;
+                        bstate[b].bw[nb as usize] = cw;
+                        bstate[b].bl[nb as usize] = link;
+                        bstate[b].nbox = nb + 1;
+                    }
+                }
+            }
+        }
+        cx += cw;
+        i += k;
+    }
+    for b in bstate { bstate[b].lines = line + 1; }
+}
+
+// ───── 入力 / input ─────
+fn browser_click(x: i32, y: i32, r: &Rect) {
+    let cur = cur_tab();
+    if y < B_TABS_H {
+        // タブを選ぶ・閉じる・足す / select, close or add a tab
+        let mut tx = 6;
+        let mut pick: Option<Id<tabs>> = None;
+        let mut close: Option<Id<tabs>> = None;
+        for t in tabs {
+            if x >= tx && x < tx + 170 {
+                if x >= tx + 140 { close = Some(t); } else { pick = Some(t); }
+            }
+            tx += 176;
+        }
+        if let Some(c) = close {
+            tabs.free(c);
+            if tabs.len() == 0 { tab_new(); }
+            cur_tab();
+        } else if let Some(p) = pick {
+            for b in bstate { bstate[b].cur = Some(p); }
+        } else if x >= tx && x < tx + 30 {
+            tab_new();
+        }
+        dirty_app(APP_BROWSER);
+        return;
+    }
+    if y < B_TABS_H + B_BAR_H {
+        if x < 40 {
+            // 戻る / back
+            if let Some(t) = cur {
+                let mut p: [u8; 128] = [0; 128];
+                let mut pl: u32 = 0;
+                if let Some(v) = tabs.get(t) {
+                    p = v.prev;
+                    pl = v.plen;
+                }
+                if pl > 0 { navigate(t, &p, pl); }
+            }
+        } else if x >= r.w - 138 {
+            if let Some(t) = cur {
+                let mut on = false;
+                if let Some(v) = tabs.get_mut(t) {
+                    v.js = !v.js;
+                    on = v.js;
+                }
+                set_note(t, if on { "JavaScript ON for this tab, but this build has no engine: scripts are still not run" } else { "JavaScript OFF for this tab" });
+                render_page(t);
+            }
+        } else {
+            for b in bstate { bstate[b].edit = true;
+            bstate[b].fresh = true; }
+        }
+        dirty_app(APP_BROWSER);
+        return;
+    }
+    // リンク（箱は画面の座標で覚えている） / links (the boxes are in screen coordinates)
+    let ax = x + r.x;
+    let ay = y + r.y;
+    let mut hitk: u32 = 0xffff;
+    for b in bstate {
+        for k in 0..bstate[b].nbox {
+            let i = k as usize;
+            if ax >= bstate[b].bx[i] && ax < bstate[b].bx[i] + bstate[b].bw[i] && ay >= bstate[b].by[i] && ay < bstate[b].by[i] + 20 {
+                hitk = bstate[b].bl[i];
+            }
+        }
+        bstate[b].edit = false;
+    }
+    if hitk != 0xffff {
+        if let Some(t) = cur { follow(t, hitk); }
+    }
+    dirty_app(APP_BROWSER);
+}
+
+fn browser_scroll(d: i32) {
+    if let Some(t) = cur_tab() {
+        let mut lines: i32 = 0;
+        for b in bstate { lines = bstate[b].lines; }
+        if let Some(v) = tabs.get_mut(t) { v.scroll = max(0, min(v.scroll + d, max(lines - 5, 0))); }
+    }
+    dirty_app(APP_BROWSER);
+}
+
+fn browser_key(code: u32, ch: u32, mods: u32) {
+    let ctrl = (mods & MOD_CTRL) != 0;
+    if code == K_CHAR && ctrl {
+        if ch == 116 || ch == 84 { tab_new(); }
+        if ch == 119 || ch == 87 {
+            if let Some(t) = cur_tab() {
+                tabs.free(t);
+                if tabs.len() == 0 { tab_new(); }
+                cur_tab();
+            }
+        }
+        if ch == 108 || ch == 76 { for b in bstate { bstate[b].edit = true;
+            bstate[b].fresh = true; } }
+        dirty_app(APP_BROWSER);
+        return;
+    }
+    let mut edit = false;
+    for b in bstate { edit = bstate[b].edit; }
+    if code == K_PGDN || (!edit && code == K_DOWN) { browser_scroll(if code == K_PGDN { 15 } else { 1 }); return; }
+    if code == K_PGUP || (!edit && code == K_UP) { browser_scroll(if code == K_PGUP { -15 } else { -1 }); return; }
+    if !edit { return; }
+    if let Some(t) = cur_tab() {
+        if code == K_ENTER {
+            let mut u: [u8; 128] = [0; 128];
+            let mut n: u32 = 0;
+            if let Some(v) = tabs.get(t) {
+                u = v.url;
+                n = v.ulen;
+            }
+            navigate(t, &u, n);
+        } else if code == K_BKSP {
+            for b in bstate { bstate[b].fresh = false; }
+            if let Some(v) = tabs.get_mut(t) {
+                // UTF-8 の 1 文字ぶん戻る / back one UTF-8 character
+                while v.ulen > 0 {
+                    v.ulen -= 1;
+                    let c = v.url[v.ulen as usize];
+                    v.url[v.ulen as usize] = 0;
+                    if (c & 0xc0) != 0x80 { break; }
+                }
+            }
+        } else if code == K_ESC {
+            for b in bstate { bstate[b].edit = false; }
+        } else if code == K_CHAR && ch >= 32 && ch < 127 {
+            take_fresh(t);
+            if let Some(v) = tabs.get_mut(t) {
+                if v.ulen < 127 {
+                    v.url[v.ulen as usize] = ch as u8;
+                    v.ulen += 1;
+                }
+            }
+        }
+    }
+    dirty_app(APP_BROWSER);
+}
+
+// 入ったばかりのアドレス欄は、最初の 1 文字で全体を置きかえる / the first character typed replaces the whole address
+fn take_fresh(t: Id<tabs>) {
+    let mut fresh = false;
+    for b in bstate {
+        fresh = bstate[b].fresh;
+        bstate[b].fresh = false;
+    }
+    if fresh {
+        if let Some(v) = tabs.get_mut(t) {
+            v.url = [0; 128];
+            v.ulen = 0;
+        }
+    }
+}
+
+fn browser_text(b: &[u8], n: u64) {
+    let mut edit = false;
+    for s in bstate { edit = bstate[s].edit; }
+    if !edit { return; }
+    if let Some(t) = cur_tab() {
+        take_fresh(t);
+        if let Some(v) = tabs.get_mut(t) {
+            for i in 0..min(n, b.len()) {
+                if v.ulen < 127 && b[i] >= 32 {
+                    v.url[v.ulen as usize] = b[i];
+                    v.ulen += 1;
+                }
+            }
+        }
+    }
+    dirty_app(APP_BROWSER);
+}

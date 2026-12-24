@@ -1,0 +1,479 @@
+// ───────────── 60_ime.fsc — Chrox 1.0: Japanese input (romaji → kana, SKK dictionary → kanji candidates) ─────────────
+// SPDX-License-Identifier: Apache-2.0
+//
+// ローマ字をかなへ直し、Space（変換キー）で SKK 形式の辞書（起動モジュール dict）から候補を引く。Enter で確定し、
+// フォーカスのあるアプリへ UTF-8 で渡す。F7 / 無変換 はカタカナ。辞書はアセットの窓（mmio、読み取りだけ）を直接読む。
+// Romaji becomes kana; Space (or Henkan) looks the reading up in an SKK-format dictionary (the boot module dict); Enter
+// commits UTF-8 to the focused app. F7 / Muhenkan give katakana. The dictionary is read in place through its mmio window.
+
+mmio asset_dict: [u8; 0x80_0000] at 0xffff_c00c_0000_0000;
+const DICT_BASE: u64 = 0xffff_c00c_0000_0000;
+
+struct Ime { on: bool, roma: [u8; 8], rlen: u32, kana: [u8; 120], klen: u32, conv: bool,
+             coff: [u64; 9], clen: [u32; 9], nc: u32, ci: u32, cx: i32, cy: i32, kata: bool }
+shared arena imes: Ime[1];
+
+fn ime_init() {
+    imes.alloc(Ime { on: false, roma: [0; 8], rlen: 0, kana: [0; 120], klen: 0, conv: false,
+                     coff: [0; 9], clen: [0; 9], nc: 0, ci: 0, cx: 0, cy: 0, kata: false });
+}
+
+fn ime_is_on() -> bool {
+    let mut o = false;
+    for i in imes { o = imes[i].on; }
+    o
+}
+
+fn ime_set(on: bool) {
+    for i in imes {
+        imes[i].on = on;
+        imes[i].rlen = 0;
+        imes[i].klen = 0;
+        imes[i].conv = false;
+    }
+    ime_dirty();
+    dirty_taskbar();
+}
+
+fn ime_toggle() { ime_set(!ime_is_on()); }
+
+fn ime_composing() -> bool {
+    let mut c = false;
+    for i in imes { c = imes[i].rlen > 0 || imes[i].klen > 0; }
+    c
+}
+
+fn ime_dirty() {
+    if let Some(f) = focused() { dirty_win(f); }
+    for i in imes {
+        dirty(imes[i].cx - 4, imes[i].cy + 16, 330, 240);
+    }
+}
+
+// ローマ字の表: "ローマ字=かな;" の並び / the romaji table: a run of "romaji=kana;"
+static ROMA: Str = "a=あ;i=い;u=う;e=え;o=お;ka=か;ki=き;ku=く;ke=け;ko=こ;sa=さ;si=し;shi=し;su=す;se=せ;so=そ;ta=た;ti=ち;chi=ち;tu=つ;tsu=つ;te=て;to=と;na=な;ni=に;nu=ぬ;ne=ね;no=の;ha=は;hi=ひ;hu=ふ;fu=ふ;he=へ;ho=ほ;ma=ま;mi=み;mu=む;me=め;mo=も;ya=や;yu=ゆ;yo=よ;ra=ら;ri=り;ru=る;re=れ;ro=ろ;wa=わ;wi=うぃ;we=うぇ;wo=を;nn=ん;n=ん;ga=が;gi=ぎ;gu=ぐ;ge=げ;go=ご;za=ざ;zi=じ;ji=じ;zu=ず;ze=ぜ;zo=ぞ;da=だ;di=ぢ;du=づ;de=で;do=ど;ba=ば;bi=び;bu=ぶ;be=べ;bo=ぼ;pa=ぱ;pi=ぴ;pu=ぷ;pe=ぺ;po=ぽ;va=ゔぁ;vi=ゔぃ;vu=ゔ;ve=ゔぇ;vo=ゔぉ;fa=ふぁ;fi=ふぃ;fe=ふぇ;fo=ふぉ;kya=きゃ;kyu=きゅ;kyo=きょ;sya=しゃ;syu=しゅ;syo=しょ;sha=しゃ;shu=しゅ;she=しぇ;sho=しょ;tya=ちゃ;tyu=ちゅ;tyo=ちょ;cha=ちゃ;chu=ちゅ;che=ちぇ;cho=ちょ;nya=にゃ;nyu=にゅ;nyo=にょ;hya=ひゃ;hyu=ひゅ;hyo=ひょ;mya=みゃ;myu=みゅ;myo=みょ;rya=りゃ;ryu=りゅ;ryo=りょ;gya=ぎゃ;gyu=ぎゅ;gyo=ぎょ;ja=じゃ;ju=じゅ;je=じぇ;jo=じょ;jya=じゃ;jyu=じゅ;jyo=じょ;zya=じゃ;zyu=じゅ;zyo=じょ;bya=びゃ;byu=びゅ;byo=びょ;pya=ぴゃ;pyu=ぴゅ;pyo=ぴょ;dya=ぢゃ;dyu=ぢゅ;dyo=ぢょ;thi=てぃ;dhi=でぃ;twu=とぅ;xa=ぁ;xi=ぃ;xu=ぅ;xe=ぇ;xo=ぉ;la=ぁ;li=ぃ;lu=ぅ;le=ぇ;lo=ぉ;xya=ゃ;xyu=ゅ;xyo=ょ;lya=ゃ;lyu=ゅ;lyo=ょ;xtu=っ;ltu=っ;xtsu=っ;xwa=ゎ;-=ー;,=、;.=。;[=「;]=」;";
+
+// ROMA の中で、roma[0..n] と同じ見出し（exact）か、それで始まる見出し（prefix）があるか
+// look roma[0..n] up in ROMA: an exact match (returns the kana offset and length) or a longer entry starting with it
+// 戻り値: 0 = なし、1 = 先頭が一致（続きを待つ）、2 = 完全一致（off / len に答え） / 0 none, 1 prefix, 2 exact
+struct RomaHit { kind: u32, off: u64, len: u64 }
+
+fn roma_find(roma: &[u8; 8], n: u32) -> RomaHit {
+    let mut res = RomaHit { kind: 0, off: 0, len: 0 };
+    let tl = ROMA.len() as u64;
+    let mut i: u64 = 0;
+    while i < tl {
+        // 見出し / the key
+        let ks = i;
+        while i < tl && ROMA.byte(i as usize) != 61 { i += 1; }
+        let kl = i - ks;
+        i += 1;
+        let vs = i;
+        while i < tl && ROMA.byte(i as usize) != 59 { i += 1; }
+        let vl = i - vs;
+        i += 1;
+        if kl < n as u64 { continue; }
+        let mut same = true;
+        for k in 0..n {
+            if ROMA.byte((ks + k as u64) as usize) != roma[k as usize] { same = false; }
+        }
+        if !same { continue; }
+        if kl == n as u64 {
+            res.kind = 2;
+            res.off = vs;
+            res.len = vl;
+            return res;
+        }
+        res.kind = 1;
+    }
+    res
+}
+
+fn kana_push_str(off: u64, len: u64) {
+    for i in imes {
+        for k in 0..len {
+            if imes[i].klen < 118 {
+                let p = imes[i].klen as usize;
+                imes[i].kana[p] = ROMA.byte((off + k) as usize);
+                imes[i].klen += 1;
+            }
+        }
+    }
+}
+
+fn kana_push_byte(b: u8) {
+    for i in imes {
+        if imes[i].klen < 118 {
+            let p = imes[i].klen as usize;
+            imes[i].kana[p] = b;
+            imes[i].klen += 1;
+        }
+    }
+}
+
+// っ（E3 81 A3）・ん（E3 82 93） / small tsu and n
+fn kana_push_tsu() {
+    kana_push_byte(0xe3);
+    kana_push_byte(0x81);
+    kana_push_byte(0xa3);
+}
+
+fn kana_push_n() {
+    kana_push_byte(0xe3);
+    kana_push_byte(0x82);
+    kana_push_byte(0x93);
+}
+
+fn is_vowel(c: u8) -> bool { c == 97 || c == 105 || c == 117 || c == 101 || c == 111 }
+
+// ローマ字のバッファを、決まるところまでかなへ / turn as much of the romaji buffer into kana as is decided
+fn roma_flush(force: bool) {
+    let mut guard: u32 = 0;
+    loop {
+        guard += 1;
+        if guard > 16 { break; }
+        let mut r: [u8; 8] = [0; 8];
+        let mut n: u32 = 0;
+        for i in imes {
+            n = imes[i].rlen;
+            for k in 0..8 { r[k] = imes[i].roma[k]; }
+        }
+        if n == 0 { break; }
+        // n 1 文字はまだ決めない（な行・にゃ行になりうる） / a lone n is not decided yet (it may become na, nya ...)
+        if n == 1 && r[0] == 110 && !force { break; }
+        let h = roma_find(&r, n);
+        if h.kind == 2 && !(n == 1 && r[0] == 110 && !force) {
+            kana_push_str(h.off, h.len);
+            for i in imes { imes[i].rlen = 0; }
+            break;
+        }
+        if h.kind == 1 && !force { break; }
+        // 決まらない: 先頭 1 文字を処理して続ける / undecided: handle the first letter and go on
+        let c0 = r[0];
+        let c1 = r[1];
+        if n >= 2 && c0 == c1 && c0 != 110 && !is_vowel(c0) {
+            kana_push_tsu();
+        } else if c0 == 110 && (n == 1 || (!is_vowel(c1) && c1 != 121)) {
+            kana_push_n();
+        } else if h.kind == 2 {
+            kana_push_str(h.off, h.len);
+            for i in imes { imes[i].rlen = 0; }
+            break;
+        } else {
+            kana_push_byte(c0);
+        }
+        for i in imes {
+            let m = imes[i].rlen;
+            for k in 1..m { imes[i].roma[(k - 1) as usize] = imes[i].roma[k as usize]; }
+            imes[i].rlen = m - 1;
+        }
+    }
+}
+
+fn ime_key(code: u32, ch: u32, mods: u32) -> bool {
+    if !ime_is_on() { return false; }
+    if (mods & (MOD_CTRL | MOD_ALT)) != 0 { return false; }
+    let mut conv = false;
+    for i in imes { conv = imes[i].conv; }
+    let composing = ime_composing();
+    if code == K_CHAR {
+        let c = ch as u8;
+        let letter = (c >= 97 && c <= 122) || (c >= 65 && c <= 90);
+        if c == 32 || code == K_HENKAN {
+            if !composing { return false; }
+            ime_convert();
+            return true;
+        }
+        if conv { ime_commit(); }
+        if letter || c == 45 || c == 44 || c == 46 || c == 91 || c == 93 {
+            let lc = if c >= 65 && c <= 90 { c + 32 } else { c };
+            for i in imes {
+                if imes[i].rlen < 7 {
+                    let p = imes[i].rlen as usize;
+                    imes[i].roma[p] = lc;
+                    imes[i].rlen += 1;
+                }
+            }
+            roma_flush(false);
+            ime_dirty();
+            return true;
+        }
+        if composing {
+            roma_flush(true);
+            kana_push_byte(c);
+            ime_dirty();
+            return true;
+        }
+        return false;
+    }
+    if code == K_HENKAN {
+        if composing { ime_convert(); return true; }
+        return false;
+    }
+    if !composing { return false; }
+    if code == K_ENTER {
+        ime_commit();
+        return true;
+    }
+    if code == K_ESC {
+        for i in imes {
+            imes[i].rlen = 0;
+            imes[i].klen = 0;
+            imes[i].conv = false;
+        }
+        ime_dirty();
+        return true;
+    }
+    if code == K_BKSP {
+        for i in imes {
+            if imes[i].conv {
+                imes[i].conv = false;
+            } else if imes[i].rlen > 0 {
+                imes[i].rlen -= 1;
+            } else {
+                while imes[i].klen > 0 {
+                    imes[i].klen -= 1;
+                    let b = imes[i].kana[imes[i].klen as usize];
+                    if b < 0x80 || b >= 0xc0 { break; }
+                }
+            }
+        }
+        ime_dirty();
+        return true;
+    }
+    if code == K_MUHENKAN || code == K_F1 + 6 {
+        roma_flush(true);
+        for i in imes {
+            imes[i].kata = !imes[i].kata;
+            imes[i].conv = false;
+        }
+        ime_dirty();
+        return true;
+    }
+    if code == K_LEFT || code == K_RIGHT || code == K_UP || code == K_DOWN {
+        if conv {
+            for i in imes {
+                let n = max(imes[i].nc, 1);
+                if code == K_UP || code == K_LEFT { imes[i].ci = (imes[i].ci + n - 1) % n; } else { imes[i].ci = (imes[i].ci + 1) % n; }
+            }
+            ime_dirty();
+        }
+        return true;
+    }
+    true
+}
+
+// かなの読みで辞書を引き、候補を並べる（見つからなければかなとカタカナ）
+// look the reading up in the dictionary and list the candidates (kana and katakana when nothing is found)
+fn ime_convert() {
+    roma_flush(true);
+    let mut conv = false;
+    for i in imes { conv = imes[i].conv; }
+    if conv {
+        for i in imes {
+            imes[i].ci = (imes[i].ci + 1) % max(imes[i].nc, 1);
+        }
+        ime_dirty();
+        return;
+    }
+    let mut kana: [u8; 120] = [0; 120];
+    let mut kl: u32 = 0;
+    for i in imes {
+        kl = imes[i].klen;
+        for k in 0..kl { kana[k as usize] = imes[i].kana[k as usize]; }
+        imes[i].nc = 0;
+        imes[i].ci = 0;
+    }
+    let dl = min(chrox_asset_len(DICT_BASE), 0x80_0000);
+    let mut p: u64 = 0;
+    let mut found = false;
+    while p < dl && !found {
+        // 行の先頭 / the start of a line
+        let ls = p;
+        while p < dl && asset_dict[p] != 10 { p += 1; }
+        let le = p;
+        p += 1;
+        if le - ls < (kl as u64) + 3 || asset_dict[ls] == 59 { continue; }
+        let mut same = true;
+        for k in 0..kl {
+            if asset_dict[ls + k as u64] != kana[k as usize] { same = false; break; }
+        }
+        if !same || asset_dict[ls + kl as u64] != 32 { continue; }
+        found = true;
+        // " /候補/候補/" / the candidates
+        let mut q = ls + kl as u64 + 1;
+        if q < le && asset_dict[q] == 47 { q += 1; }
+        let mut nc: u32 = 0;
+        while q < le && nc < 8 {
+            let cs = q;
+            while q < le && asset_dict[q] != 47 && asset_dict[q] != 59 { q += 1; }
+            let ce = q;
+            while q < le && asset_dict[q] != 47 { q += 1; }
+            q += 1;
+            if ce > cs {
+                for i in imes {
+                    imes[i].coff[nc as usize] = cs;
+                    imes[i].clen[nc as usize] = (ce - cs) as u32;
+                }
+                nc += 1;
+            }
+        }
+        for i in imes { imes[i].nc = nc; }
+    }
+    for i in imes {
+        imes[i].conv = true;
+        imes[i].kata = false;
+        // 候補の最後: そのままのかな（clen = 0 は「かな」の意味） / the last candidate: the kana itself (clen 0 = kana)
+        let n = imes[i].nc;
+        if n < 9 {
+            imes[i].coff[n as usize] = 0;
+            imes[i].clen[n as usize] = 0;
+            imes[i].nc = n + 1;
+        }
+    }
+    ime_dirty();
+}
+
+// 今の候補（か、かな / カタカナ）を Txt へ / the current candidate (or the kana / katakana) into a Txt
+fn ime_current(out: &mut Txt) {
+    let mut conv = false;
+    let mut off: u64 = 0;
+    let mut len: u32 = 0;
+    let mut kata = false;
+    let mut kana: [u8; 120] = [0; 120];
+    let mut kl: u32 = 0;
+    for i in imes {
+        conv = imes[i].conv;
+        kata = imes[i].kata;
+        kl = imes[i].klen;
+        for k in 0..kl { kana[k as usize] = imes[i].kana[k as usize]; }
+        if conv {
+            let c = imes[i].ci as usize;
+            off = imes[i].coff[c];
+            len = imes[i].clen[c];
+        }
+    }
+    if conv && len > 0 {
+        for k in 0..len { tbyte(out, asset_dict[off + k as u64]); }
+        return;
+    }
+    if kata {
+        // ひらがな U+3041-3096 → カタカナ U+30A1-30F6 / hiragana to katakana
+        let mut i: u64 = 0;
+        while i < kl as u64 {
+            let d = utf8_at(&kana, i, kl as u64);
+            let cp = (d & 0xffff_ffff) as u32;
+            let k = max(d >> 32, 1);
+            if cp >= 0x3041 && cp <= 0x3096 {
+                let kc = cp + 0x60;
+                tbyte(out, (0xe0 | (kc >> 12)) as u8);
+                tbyte(out, (0x80 | ((kc >> 6) & 63)) as u8);
+                tbyte(out, (0x80 | (kc & 63)) as u8);
+            } else {
+                for j in 0..k { tbyte(out, kana[(i + j) as usize]); }
+            }
+            i += k;
+        }
+        return;
+    }
+    for k in 0..kl { tbyte(out, kana[k as usize]); }
+}
+
+fn ime_commit() {
+    roma_flush(true);
+    let mut t = tnew();
+    ime_current(&mut t);
+    for i in imes {
+        imes[i].rlen = 0;
+        imes[i].klen = 0;
+        imes[i].conv = false;
+        imes[i].kata = false;
+    }
+    ime_dirty();
+    if t.n > 0 { ui_text(&t.b, t.n as u64); }
+}
+
+// キャレットの位置に、組み立て中の文字列を下線つきで描く（アプリが呼ぶ） / draw the composition underlined at the caret (apps call this)
+fn ime_inline(x: i32, y: i32) {
+    for i in imes {
+        imes[i].cx = x;
+        imes[i].cy = y;
+    }
+    if !ime_composing() { return; }
+    let mut t = tnew();
+    ime_current(&mut t);
+    let mut rl: u32 = 0;
+    let mut rb: [u8; 8] = [0; 8];
+    for i in imes {
+        rl = imes[i].rlen;
+        for k in 0..8 { rb[k] = imes[i].roma[k]; }
+    }
+    for k in 0..rl { tbyte(&mut t, rb[k as usize]); }
+    let w = txt_w(&t);
+    fill(x, y - 1, w + 2, 18, 0x00fff4c8);
+    draw_txt(x + 1, y, &t, 0x00202020);
+    fill(x, y + 16, w + 2, 2, C_ACCENT);
+}
+
+// 候補の一覧 / the candidate list
+fn ime_draw() {
+    let mut conv = false;
+    let mut nc: u32 = 0;
+    let mut ci: u32 = 0;
+    let mut x: i32 = 0;
+    let mut y: i32 = 0;
+    for i in imes {
+        conv = imes[i].conv;
+        nc = imes[i].nc;
+        ci = imes[i].ci;
+        x = imes[i].cx;
+        y = imes[i].cy + 22;
+    }
+    if !conv || nc == 0 { return; }
+    let h = (nc as i32) * 22 + 8;
+    if !clip_hits(x - 2, y - 2, 320, h + 4) { return; }
+    round_rect(x - 1, y - 1, 302, h + 2, 7, 0x00404858);
+    round_rect(x, y, 300, h, 6, C_WHITE);
+    for k in 0..nc {
+        let iy = y + 4 + (k as i32) * 22;
+        if k == ci { round_rect(x + 3, iy - 1, 294, 21, 4, 0x00d6e4ff); }
+        let mut t = tnew();
+        tnum(&mut t, (k + 1) as u64);
+        tput(&mut t, ". ");
+        let mut off: u64 = 0;
+        let mut len: u32 = 0;
+        for i in imes {
+            off = imes[i].coff[k as usize];
+            len = imes[i].clen[k as usize];
+        }
+        if len == 0 {
+            for i in imes {
+                for j in 0..imes[i].klen { tbyte(&mut t, imes[i].kana[j as usize]); }
+            }
+        } else {
+            for j in 0..len { tbyte(&mut t, asset_dict[off + j as u64]); }
+        }
+        draw_txt(x + 10, iy + 1, &t, C_TEXT);
+    }
+}
+
+fn ime_click(mx: i32, my: i32) -> bool {
+    let mut conv = false;
+    let mut nc: u32 = 0;
+    let mut x: i32 = 0;
+    let mut y: i32 = 0;
+    for i in imes {
+        conv = imes[i].conv;
+        nc = imes[i].nc;
+        x = imes[i].cx;
+        y = imes[i].cy + 22;
+    }
+    if !conv { return false; }
+    if mx >= x && mx < x + 300 && my >= y + 4 && my < y + 4 + (nc as i32) * 22 {
+        let k = ((my - y - 4) / 22) as u32;
+        for i in imes { imes[i].ci = min(k, nc - 1); }
+        ime_commit();
+        return true;
+    }
+    false
+}

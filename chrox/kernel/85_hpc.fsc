@@ -1,0 +1,221 @@
+// ───────────── 85_hpc.fsc — Chrox 1.0: parallel compute on cores 3 and up ─────────────
+// SPDX-License-Identifier: Apache-2.0
+//
+// 仕事は own の小包（chan で移動）。計算コアは受け取った小包を計算して返すだけで、状態を共有しない。
+// ベンチマーク: (1) 列の走査（1 コア 1 つのアリーナを for id in で合計。Fascon の列化で 1 要素 1 クロック未満）、
+// (2) マンデルブロ集合（行ごとの仕事を全計算コアへ配る、f64）。結果と所要時間をターミナルへ返す。
+// Work items are own parcels moved over channels; compute cores only compute and send them back, nothing is shared.
+// Benchmarks: (1) a column scan (each core sums an arena with for id in; Fascon columns run under one cycle per element),
+// (2) the Mandelbrot set (rows are spread over every compute core, f64). Results and timings go back to the terminal.
+
+const JOB_SCAN: u32 = 1;
+const JOB_MANDEL: u32 = 2;
+
+struct Job { kind: u32, req: u32, part: u32, lo: u64, hi: u64, result: u64, ticks: u64, core: u32, term: Option<Id<terms>> }
+chan hjobs: own Job[64];
+chan hdone: own Job[64];
+
+struct HpcState { req: u32, sent: u32, got: u32, sum: u64, t0: u64, kind: u32, term: Option<Id<terms>>, last_ns_x100: u64, runs: u32 }
+shared arena hpcs: HpcState[1];
+
+// 計算コアの列の走査に使うアリーナ（コアごとの実体: 各コアが自分の表を持つ）
+// the arena scanned by compute cores (per-core instances: every core has its own table)
+struct Particle { mass: u64, energy: u64, alive: u64 }
+arena parts: Particle[4096];
+
+fn hpc_state_init() {
+    hpcs.alloc(HpcState { req: 0, sent: 0, got: 0, sum: 0, t0: 0, kind: 0, term: None, last_ns_x100: 0, runs: 0 });
+}
+
+fn hpc_workers() -> u32 {
+    let n = cpu_count();
+    if n > 3 { n - 3 } else { 0 }
+}
+
+fn core_hpc(c: u64) {
+    let me = c as u32;
+    tick_start();
+    // 自分の表を満たす / fill this core table
+    let mut k: u64 = 0;
+    while k < 4096 {
+        parts.alloc(Particle { mass: k % 97 + 1, energy: (k * 31) % 1009, alive: 1 });
+        k += 1;
+    }
+    loop {
+        let t0 = timer_now();
+        match hjobs.recv() {
+            Some(j) => {
+                let mut job = j;
+                let s = timer_now();
+                if job.kind == JOB_SCAN {
+                    job.result = scan_parts(job.hi);
+                } else {
+                    job.result = mandel_rows(job.lo, job.hi);
+                }
+                job.ticks = timer_now() - s;
+                job.core = me;
+                let t1 = timer_now();
+                hdone.send(job);
+                stat_add(me, t1 - t0, timer_now() - t0, 1);
+            }
+            None => {
+                sleep_tick();
+                stat_add(me, 0, timer_now() - t0, 0);
+            }
+        }
+    }
+}
+
+// 列の走査を reps 回（for id in の総和は、コンパイラが列を足して分岐なしの走査にする）
+// the column scan, reps times (the compiler gives this for id in sum a column and a branch-free scan)
+fn scan_parts(reps: u64) -> u64 {
+    let mut total: u64 = 0;
+    let mut r: u64 = 0;
+    while r < reps {
+        let mut s: u64 = 0;
+        for id in parts { s += parts[id].energy; }
+        total = total.wrapping_add(s);
+        r += 1;
+    }
+    total
+}
+
+// マンデルブロ集合: 行 lo..hi（各行 512 点、最大 256 回）の反復回数の合計
+// the Mandelbrot set: the total iteration count of rows lo..hi (512 points per row, at most 256 iterations)
+fn mandel_rows(lo: u64, hi: u64) -> u64 {
+    let mut total: u64 = 0;
+    let mut row = lo;
+    while row < hi {
+        let ci = (row as f64) / 256.0 * 2.4 - 1.2;
+        let mut col: u64 = 0;
+        while col < 512 {
+            let cr = (col as f64) / 512.0 * 3.2 - 2.2;
+            let mut zr: f64 = 0.0;
+            let mut zi: f64 = 0.0;
+            let mut it: u64 = 0;
+            while it < 256 && zr * zr + zi * zi < 4.0 {
+                let t = zr * zr - zi * zi + cr;
+                zi = 2.0 * zr * zi + ci;
+                zr = t;
+                it += 1;
+            }
+            total += it;
+            col += 1;
+        }
+        row += 1;
+    }
+    total
+}
+
+fn hpc_command(t: Id<terms>, line: &[u8; 160], a: &Args) {
+    let w = hpc_workers();
+    if w == 0 {
+        term_puts(t, "hpc: no compute cores (needs 4 or more cores: core 0 screen, 1 audio, 2 network)\n");
+        return;
+    }
+    let mandel = arg_is(line, a, 1, "mandel");
+    let mut busy = false;
+    for h in hpcs { busy = hpcs[h].sent != hpcs[h].got; }
+    if busy { term_puts(t, "hpc: a run is still in progress\n"); return; }
+    let parts_n: u32 = if mandel { w * 4 } else { w };
+    let mut req: u32 = 0;
+    for h in hpcs {
+        hpcs[h].req += 1;
+        req = hpcs[h].req;
+        hpcs[h].sent = parts_n;
+        hpcs[h].got = 0;
+        hpcs[h].sum = 0;
+        hpcs[h].t0 = timer_now();
+        hpcs[h].kind = if mandel { JOB_MANDEL } else { JOB_SCAN };
+        hpcs[h].term = Some(t);
+    }
+    let mut o = tnew();
+    tput(&mut o, if mandel { "hpc mandel: 256 rows x 512 points, " } else { "hpc bench: column scan of 4096 elements x 2000, " });
+    tnum(&mut o, parts_n as u64);
+    tput(&mut o, " parts on ");
+    tnum(&mut o, w as u64);
+    tput(&mut o, " compute core(s) ...");
+    term_line(t, &o);
+    for p in 0..parts_n {
+        let lo = (p as u64) * 256 / parts_n as u64;
+        let hi = ((p + 1) as u64) * 256 / parts_n as u64;
+        hjobs.send(own Job { kind: if mandel { JOB_MANDEL } else { JOB_SCAN }, req: req, part: p, lo: lo, hi: if mandel { hi } else { 2000 },
+                             result: 0, ticks: 0, core: 0, term: Some(t) });
+    }
+}
+
+// 終わった仕事を集める（コア 0） / collect finished work (core 0)
+fn hpc_drain() -> u32 {
+    let mut n: u32 = 0;
+    loop {
+        match hdone.recv() {
+            Some(j) => {
+                n += 1;
+                let mut fin = false;
+                let mut t: Option<Id<terms>> = None;
+                let mut sum: u64 = 0;
+                let mut dt: u64 = 0;
+                let mut kind: u32 = 0;
+                for h in hpcs {
+                    if j.req == hpcs[h].req {
+                        hpcs[h].got += 1;
+                        hpcs[h].sum = hpcs[h].sum.wrapping_add(j.result);
+                        if hpcs[h].got == hpcs[h].sent {
+                            fin = true;
+                            t = hpcs[h].term;
+                            sum = hpcs[h].sum;
+                            dt = timer_now() - hpcs[h].t0;
+                            kind = hpcs[h].kind;
+                            hpcs[h].runs += 1;
+                        }
+                    }
+                }
+                if fin {
+                    if let Some(tt) = t {
+                        let f = max(timer_freq(), 1);
+                        let us = dt * 1000000 / f;
+                        let mut o = tnew();
+                        tput(&mut o, "  done in ");
+                        tnum(&mut o, us / 1000);
+                        tbyte(&mut o, 46);
+                        tnum(&mut o, (us % 1000) / 100);
+                        tput(&mut o, " ms, result ");
+                        tnum(&mut o, sum);
+                        if kind == JOB_SCAN {
+                            // 1 要素あたりの時間 / time per element
+                            let elems = (hpc_workers() as u64) * 4096 * 2000;
+                            let ps = dt * 1000000000 / f * 1000 / max(elems, 1);
+                            tput(&mut o, ", ");
+                            tnum(&mut o, ps / 1000);
+                            tbyte(&mut o, 46);
+                            tnum2(&mut o, (ps % 1000) / 10);
+                            tput(&mut o, " ns per element per core");
+                            for h in hpcs { hpcs[h].last_ns_x100 = ps / 10; }
+                        }
+                        term_line(tt, &o);
+                    }
+                }
+                drop(j);
+            }
+            None => break,
+        }
+    }
+    n
+}
+
+fn hpc_summary(t: &mut Txt) {
+    let w = hpc_workers();
+    tnum(t, w as u64);
+    tput(t, " compute core(s)");
+    for h in hpcs {
+        tput(t, ", runs ");
+        tnum(t, hpcs[h].runs as u64);
+        if hpcs[h].last_ns_x100 > 0 {
+            tput(t, ", scan ");
+            tnum(t, hpcs[h].last_ns_x100 / 100);
+            tbyte(t, 46);
+            tnum2(t, hpcs[h].last_ns_x100 % 100);
+            tput(t, " ns/elem");
+        }
+    }
+}

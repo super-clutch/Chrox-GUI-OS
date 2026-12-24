@@ -1,0 +1,63 @@
+/* kernel.ld — Chrox 1.0 BSP for x86_64 PCs (Limine, Multiboot2): derived from bsp/qemu-x86_64-bios/bios.ld
+ * SPDX-License-Identifier: Apache-2.0
+ *
+ *   Limine loads every PT_LOAD at its physical address (= its virtual address: the kernel runs on an identity map of the
+ *   first 4 GiB) and zeroes what lies beyond the file contents, so there is no ROM copy and no zeroing loop any more.
+ *   The image starts at @BASE@ (16 MiB: the first megabytes of a UEFI PC often hold firmware data).
+ *
+ *   [multiboot2 header][.text .rodata exception table .data][.tbss][.fascon_arena 2 MiB aligned][.bss][.fascon_user 2 MiB
+ *   aligned][per-core TLS x @NCPU@][stacks and frames of cores 1..@NCPU@-1][stack][own frame][own heap]
+ *
+ *   @NCPU@ and @BASE@ are filled in by tools/build_iso.py (FASCON2_MAX_CPUS must have the same value). */
+ENTRY(_start)
+NCPU = @NCPU@;
+
+SECTIONS
+{
+    . = @BASE@;
+    __kernel_start = .;
+    .multiboot2 : { KEEP(*(.multiboot2)) }
+    .text : ALIGN(16) { *(.text.boot32) *(.text .text.*) }
+    .rodata : ALIGN(16) { *(.rodata .rodata.*) }
+    __ex_table : ALIGN(8) { __start___ex_table = .; KEEP(*(__ex_table)) __stop___ex_table = .; }
+    .data : ALIGN(16) { *(.data .data.*) . = ALIGN(16); }
+    /* multi-core: .tdata (initialised per-core data) is not used; it is aligned like .tbss so the TLS segment is exactly .tbss */
+    .tdata : ALIGN(128) { *(.tdata .tdata.*) }
+    __image_end = .;
+    .tbss (NOLOAD) : ALIGN(128) { *(.tbss .tbss.*) *(.tcommon) }
+    ASSERT(SIZEOF(.tdata) == 0, "Chrox: initialized per-core data (.tdata) is not supported by this BSP")
+    __tls_memsz = (ADDR(.tbss) + SIZEOF(.tbss)) - ADDR(.tdata);
+    __tls_align = MAX(ALIGNOF(.tdata), ALIGNOF(.tbss));
+    .fascon_arena (NOLOAD) : ALIGN(0x200000) {
+        __arena_start = .;
+        *(.bss.fascon_arena .bss.fascon_arena.*)
+        . = ALIGN(16);
+        __arena_end = .;
+    }
+    .bss (NOLOAD) : ALIGN(4096) {
+        __bss_start = .;
+        *(.bss.boot)
+        *(.bss .bss.*) *(COMMON)
+        . = ALIGN(16);
+        __bss_end = .;
+    }
+    .fascon_user (NOLOAD) : ALIGN(0x200000) { *(.bss.fascon_user .bss.fascon_user.*) }
+    . = ALIGN(4096);
+    .percpu (NOLOAD) : { __percpu_start = .; . += NCPU * ALIGN(__tls_memsz + 4096, 4096); __percpu_end = .; }
+    /* cores 1..NCPU-1: 64 KiB stacks and 256 KiB frame regions */
+    . = ALIGN(4096);
+    .smp_stack (NOLOAD) : { . += 0x10000 * (NCPU - 1); __smp_stack_top = .; }
+    . = ALIGN(4096);
+    .smp_frame (NOLOAD) : { __smp_frame_start = .; . += 0x40000 * (NCPU - 1); __smp_frame_end = .; }
+    . = ALIGN(4096);
+    .stack (NOLOAD) : { . += 0x40000; __stack_top = .; }
+    . = ALIGN(4096);
+    .frame (NOLOAD) : { __frame_start = .; . += 0x100000; __frame_end = .; }
+    /* own heap: core 0 (the desktop) takes the first half, the other cores share the second half */
+    . = ALIGN(0x200000);
+    .heap (NOLOAD) : { __heap_start = .; . += 0x2000000; __heap_end = .; }
+    __kernel_end = .;
+    ASSERT(__kernel_end <= 0x40000000, "Chrox: the kernel image must end below 1 GiB")
+
+    /DISCARD/ : { *(.comment) *(.note*) *(.eh_frame*) }
+}

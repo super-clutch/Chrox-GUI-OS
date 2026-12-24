@@ -1,0 +1,691 @@
+// ───────────── 50_apps.fsc — Chrox 1.0: applications (dispatch, monitor, editor, RAM files, settings, about) ─────────────
+// SPDX-License-Identifier: Apache-2.0
+
+// ───── 振り分け / dispatch ─────
+fn app_opened(id: Id<wins>, app: u32) {
+    if app == APP_BROWSER { browser_opened(); }
+    if app == APP_INSTALL { install_opened(); }
+    if id == id { }
+}
+
+fn app_draw(id: Id<wins>, app: u32, r: &Rect) {
+    if app == APP_TERM {
+        let mut t: Option<Id<terms>> = None;
+        if let Some(w) = wins.get(id) { t = w.term; }
+        if let Some(tt) = t { term_draw(tt, r); }
+    } else if app == APP_EDIT {
+        let mut e: Option<Id<edits>> = None;
+        if let Some(w) = wins.get(id) { e = w.edit; }
+        if let Some(ee) = e { edit_draw(ee, r, is_focused(id)); }
+    } else if app == APP_MON {
+        mon_draw(r);
+    } else if app == APP_FILES {
+        files_draw(r);
+    } else if app == APP_SET {
+        set_draw(r);
+    } else if app == APP_NET {
+        netapp_draw(r);
+    } else if app == APP_ABOUT {
+        about_draw(r);
+    } else if app == APP_INSTALL {
+        install_draw(r);
+    } else if app == APP_BROWSER {
+        browser_draw(r);
+    }
+}
+
+fn app_click(id: Id<wins>, app: u32, x: i32, y: i32, r: &Rect) {
+    if app == APP_SET { set_click(x, y); }
+    if app == APP_NET { netapp_click(x, y); }
+    if app == APP_FILES { files_click(x, y); }
+    if app == APP_INSTALL { install_click(x, y); }
+    if app == APP_BROWSER { browser_click(x, y, r); }
+    if app == APP_MON { dirty_win(id); }
+}
+
+fn app_key(id: Id<wins>, app: u32, code: u32, ch: u32, mods: u32) {
+    if app == APP_TERM {
+        let mut t: Option<Id<terms>> = None;
+        if let Some(w) = wins.get(id) { t = w.term; }
+        if let Some(tt) = t { term_key(tt, code, ch, mods); }
+    } else if app == APP_EDIT {
+        let mut e: Option<Id<edits>> = None;
+        if let Some(w) = wins.get(id) { e = w.edit; }
+        if let Some(ee) = e { edit_key(ee, code, ch, mods); }
+        dirty_win(id);
+    } else if app == APP_BROWSER {
+        browser_key(code, ch, mods);
+    }
+}
+
+fn app_text(id: Id<wins>, app: u32, b: &[u8], n: u64) {
+    if app == APP_TERM {
+        let mut t: Option<Id<terms>> = None;
+        if let Some(w) = wins.get(id) { t = w.term; }
+        if let Some(tt) = t { term_input(tt, b, n); }
+    } else if app == APP_EDIT {
+        let mut e: Option<Id<edits>> = None;
+        if let Some(w) = wins.get(id) { e = w.edit; }
+        if let Some(ee) = e { edit_insert(ee, b, n); }
+        dirty_win(id);
+    } else if app == APP_BROWSER {
+        browser_text(b, n);
+    }
+}
+
+// アプリの窓を描き直す / redraw the windows of an app
+fn dirty_app(app: u32) {
+    for w in wins {
+        if wins[w].app == app && !wins[w].minimized { dirty_win(w); }
+    }
+}
+
+// ───── 共通の部品 / shared widgets ─────
+fn button(x: i32, y: i32, w: i32, label: Str, on: bool) {
+    round_rect(x, y, w, 28, 7, if on { C_ACCENT } else { 0x00e2e7f0 });
+    let tw = text_w(label);
+    text(x + (w - tw) / 2, y + 6, label, if on { C_WHITE } else { C_TEXT });
+}
+
+fn hit(x: i32, y: i32, bx: i32, by: i32, bw: i32, bh: i32) -> bool {
+    x >= bx && x < bx + bw && y >= by && y < by + bh
+}
+
+fn bar(x: i32, y: i32, w: i32, h: i32, permille: u32, c: u32) {
+    round_rect(x, y, w, h, 3, 0x00dfe4ec);
+    let fw = ((w as u32) * min(permille, 1000) / 1000) as i32;
+    if fw > 2 { round_rect(x, y, fw, h, 3, c); }
+}
+
+fn label_value(x: i32, y: i32, l: Str, v: &Txt) {
+    text(x, y, l, C_MUTED);
+    draw_txt(x + 150, y, v, C_TEXT);
+}
+
+// ───── コアごとの統計（全コアが書く: critical） / per-core statistics (written by every core: critical) ─────
+const ROLE_UI: u32 = 1;
+const ROLE_AUDIO: u32 = 2;
+const ROLE_NET: u32 = 3;
+const ROLE_HPC: u32 = 4;
+const ROLE_IDLE: u32 = 5;
+
+struct CoreStat { core: u32, role: u32, load: u32, busy: u64, total: u64, loops: u64, work: u64 }
+shared arena cores: CoreStat[64];
+
+fn stats_init() {
+    let n = cpu_count();
+    for c in 0..n {
+        let role = if c == 0 { ROLE_UI } else if c == 1 { ROLE_AUDIO } else if c == 2 { ROLE_NET } else { ROLE_HPC };
+        cores.alloc(CoreStat { core: c, role: role, load: 0, busy: 0, total: 0, loops: 0, work: 0 });
+    }
+}
+
+// busy / total（時計の刻み）を足し、半秒ごとに負荷（千分率）を出す / add busy / total ticks; every half second compute the load
+fn stat_add(core: u32, busy: u64, total: u64, work: u64) {
+    let half = timer_freq() / 2;
+    critical {
+        for id in cores {
+            if cores[id].core == core {
+                cores[id].busy += busy;
+                cores[id].total += total;
+                cores[id].loops += 1;
+                cores[id].work += work;
+                if cores[id].total >= half && cores[id].total > 0 {
+                    cores[id].load = (cores[id].busy * 1000 / cores[id].total) as u32;
+                    cores[id].busy = 0;
+                    cores[id].total = 0;
+                }
+            }
+        }
+    }
+}
+
+fn role_name(r: u32) -> Str {
+    if r == ROLE_UI { "screen + input" } else if r == ROLE_AUDIO { "audio DSP" } else if r == ROLE_NET { "network" }
+    else if r == ROLE_HPC { "compute" } else { "idle" }
+}
+
+// ───── システムモニタ / system monitor ─────
+fn mon_draw(r: &Rect) {
+    fill(r.x, r.y, r.w, r.h, C_PANEL);
+    let x = r.x + 18;
+    let mut y = r.y + 12;
+    let mut t = tnew();
+    for i in 0..48 {
+        let c = chrox_cpu_brand_byte(i);
+        if c >= 32 && c < 127 { tbyte(&mut t, c as u8); }
+    }
+    draw_txt(x, y, &t, C_TEXT);
+    y += 22;
+    let n = cpu_count();
+    let mut s = tnew();
+    tnum(&mut s, n as u64);
+    tput(&mut s, " cores online");
+    if chrox_cpu_feature(11) != 0 { tput(&mut s, " (hybrid: P = performance, E = efficiency)"); }
+    draw_txt(x, y, &s, C_MUTED);
+    y += 26;
+    // コアごとの棒（2 列） / per-core bars (two columns)
+    let mut loads: [u32; 64] = [0; 64];
+    let mut roles: [u32; 64] = [0; 64];
+    critical {
+        for id in cores {
+            let c = cores[id].core as usize;
+            if c < 64 {
+                loads[c] = cores[id].load;
+                roles[c] = cores[id].role;
+            }
+        }
+    }
+    let cols: u32 = if n > 16 { 4 } else { 2 };
+    let cw = (r.w - 36) / cols as i32;
+    let rows = (n + cols - 1) / cols;
+    let rh: i32 = if rows > 12 { 14 } else { 22 };
+    for c in 0..n {
+        let col = (c % cols) as i32;
+        let row = (c / cols) as i32;
+        let bx = x + col * cw;
+        let by = y + row * rh;
+        let mut l = tnew();
+        tnum(&mut l, c as u64);
+        let k = chrox_core_kind_of(c);
+        if k == 1 { tput(&mut l, "P"); } else if k == 2 { tput(&mut l, "E"); }
+        draw_txt(bx, by, &l, C_MUTED);
+        let ld = loads[c as usize];
+        bar(bx + 34, by + 4, cw - 150, rh - 8, ld, if ld > 800 { C_BAD } else if ld > 400 { C_WARN } else { C_OK });
+        if rh >= 18 { text(bx + cw - 110, by, role_name(roles[c as usize]), C_MUTED); }
+    }
+    y += (rows as i32) * rh + 14;
+    fill(x, y, r.w - 36, 1, 0x00d8dee8);
+    y += 10;
+    let mut m = tnew();
+    tnum(&mut m, chrox_mem_usable() >> 20);
+    tput(&mut m, " MiB usable, own heap ");
+    tnum(&mut m, (heap_live_bytes() as u64) >> 10);
+    tput(&mut m, " KiB in ");
+    tnum(&mut m, heap_live_blocks() as u64);
+    tput(&mut m, " blocks");
+    label_value(x, y, "memory", &m);
+    y += 22;
+    let mut a = tnew();
+    tput(&mut a, "windows ");
+    tnum(&mut a, wins.len() as u64);
+    tput(&mut a, "/16  terminals ");
+    tnum(&mut a, terms.len() as u64);
+    tput(&mut a, "/3  editors ");
+    tnum(&mut a, edits.len() as u64);
+    tput(&mut a, "/2  files ");
+    tnum(&mut a, files.len() as u64);
+    tput(&mut a, "/16  tabs ");
+    tnum(&mut a, tabs.len() as u64);
+    tput(&mut a, "/8");
+    label_value(x, y, "arenas", &a);
+    y += 22;
+    let mut f = tnew();
+    for u in ui {
+        tnum(&mut f, ui[u].fps as u64);
+        tput(&mut f, " fps, ");
+        tnum(&mut f, ui[u].presents);
+        tput(&mut f, " rectangles presented");
+    }
+    label_value(x, y, "screen", &f);
+    y += 22;
+    let mut ip = tnew();
+    input_stats_locked(&mut ip);
+    label_value(x, y, "input", &ip);
+    y += 22;
+    let mut au = tnew();
+    audio_summary(&mut au);
+    label_value(x, y, "audio", &au);
+    y += 22;
+    let mut ne = tnew();
+    net_summary(&mut ne);
+    label_value(x, y, "network", &ne);
+    y += 22;
+    let mut hp = tnew();
+    hpc_summary(&mut hp);
+    label_value(x, y, "compute", &hp);
+}
+
+fn input_stats_locked(t: &mut Txt) {
+    critical { input_stats(t); }
+}
+
+// ───── RAM のファイル / RAM files ─────
+struct RamFile { name: [u8; 32], nlen: u32, data: [u8; 16384], len: u32 }
+shared arena files: RamFile[16];
+
+fn files_find(name: &[u8], nlen: u32) -> Option<Id<files>> {
+    let mut f: Option<Id<files>> = None;
+    for id in files {
+        if files[id].nlen == nlen {
+            let mut same = true;
+            for i in 0..nlen {
+                if files[id].name[i as usize] != name[i as u64] { same = false; }
+            }
+            if same { f = Some(id); }
+        }
+    }
+    f
+}
+
+fn files_save(name: &[u8], nlen: u32, data: &[u8], len: u32) -> bool {
+    let nl = min(nlen, 32);
+    let dl = min(len, 16384);
+    let id = match files_find(name, nl) {
+        Some(i) => Some(i),
+        None => files.alloc(RamFile { name: [0; 32], nlen: 0, data: [0; 16384], len: 0 }),
+    };
+    if let Some(i) = id {
+        if let Some(f) = files.get_mut(i) {
+            for k in 0..nl { f.name[k as usize] = name[k as u64]; }
+            f.nlen = nl;
+            for k in 0..dl { f.data[k as usize] = data[k as u64]; }
+            f.len = dl;
+        }
+        dirty_app(APP_FILES);
+        return true;
+    }
+    false
+}
+
+fn files_list(t: Id<terms>) {
+    if files.len() == 0 { term_puts(t, "(no RAM files; write <name> <text> or save from the editor)\n"); }
+    for id in files {
+        let mut o = tnew();
+        for i in 0..files[id].nlen { tbyte(&mut o, files[id].name[i as usize]); }
+        tpad(&mut o, 34);
+        tnum(&mut o, files[id].len as u64);
+        tput(&mut o, " bytes");
+        term_line(t, &o);
+    }
+    let mut a = tnew();
+    tput(&mut a, "assets: font ");
+    tnum(&mut a, chrox_asset_len(FONT_BASE));
+    tput(&mut a, " bytes, dict ");
+    tnum(&mut a, chrox_asset_len(DICT_BASE));
+    tput(&mut a, " bytes, cacert ");
+    tnum(&mut a, chrox_asset_len(CACERT_BASE));
+    tput(&mut a, " bytes (boot modules from /assets on the ISO)");
+    term_line(t, &a);
+}
+
+fn files_cat(t: Id<terms>, line: &[u8; 160], a: &Args) {
+    if a.n < 2 { term_puts(t, "cat: usage: cat <name>\n"); return; }
+    let mut nm: [u8; 32] = [0; 32];
+    let nl = min(a.l[1], 32);
+    for i in 0..nl { nm[i as usize] = line[(a.s[1] + i) as usize]; }
+    match files_find(&nm, nl) {
+        Some(id) => {
+            if let Some(f) = files.get(id) { term_bytes(t, &f.data, f.len as u64); }
+            term_byte(t, 10);
+        }
+        None => term_puts(t, "cat: no such file\n"),
+    }
+}
+
+fn files_write(t: Id<terms>, line: &[u8; 160], n: u32, a: &Args) {
+    if a.n < 2 { term_puts(t, "write: usage: write <name> <text>\n"); return; }
+    let mut nm: [u8; 32] = [0; 32];
+    let nl = min(a.l[1], 32);
+    for i in 0..nl { nm[i as usize] = line[(a.s[1] + i) as usize]; }
+    let mut body = tnew();
+    arg_rest(line, n, a, 2, &mut body);
+    tbyte(&mut body, 10);
+    if files_save(&nm, nl, &body.b, body.n) { term_puts(t, "saved\n"); } else { term_puts(t, "write: no room (16 files)\n"); }
+}
+
+fn files_rm(t: Id<terms>, line: &[u8; 160], a: &Args) {
+    if a.n < 2 { term_puts(t, "rm: usage: rm <name>\n"); return; }
+    let mut nm: [u8; 32] = [0; 32];
+    let nl = min(a.l[1], 32);
+    for i in 0..nl { nm[i as usize] = line[(a.s[1] + i) as usize]; }
+    match files_find(&nm, nl) {
+        Some(id) => {
+            files.free(id);
+            dirty_app(APP_FILES);
+            term_puts(t, "removed\n");
+        }
+        None => term_puts(t, "rm: no such file\n"),
+    }
+}
+
+fn files_draw(r: &Rect) {
+    fill(r.x, r.y, r.w, r.h, C_PANEL);
+    let x = r.x + 18;
+    let mut y = r.y + 12;
+    text(x, y, "RAM files", C_TEXT);
+    y += 24;
+    if files.len() == 0 { text(x + 12, y, "(none yet: the editor saves here with Ctrl+S)", C_MUTED); y += 22; }
+    for id in files {
+        round_rect(x, y, r.w - 36, 26, 6, 0x00e8edf5);
+        let mut o = tnew();
+        for i in 0..files[id].nlen { tbyte(&mut o, files[id].name[i as usize]); }
+        draw_txt(x + 10, y + 5, &o, C_TEXT);
+        let mut s = tnew();
+        tnum(&mut s, files[id].len as u64);
+        tput(&mut s, " B");
+        draw_txt(x + r.w - 120, y + 5, &s, C_MUTED);
+        y += 30;
+        if y > r.y + r.h - 150 { break; }
+    }
+    y += 8;
+    text(x, y, "Boot assets (/assets on the ISO, read-only)", C_TEXT);
+    y += 24;
+    asset_row(x, y, "font.chxf", "Noto Sans Mono CJK JP glyphs (OFL 1.1)", chrox_asset_len(FONT_BASE));
+    y += 22;
+    asset_row(x, y, "skk dictionary", "kana-kanji dictionary (SKK format)", chrox_asset_len(DICT_BASE));
+    y += 22;
+    asset_row(x, y, "cacert.pem", "CA certificates (MPL 2.0)", chrox_asset_len(CACERT_BASE));
+    y += 30;
+    text(x, y, "Disks", C_TEXT);
+    y += 24;
+    let mut d = tnew();
+    disk_summary(&mut d);
+    draw_txt(x + 10, y, &d, C_MUTED);
+}
+
+fn asset_row(x: i32, y: i32, name: Str, what: Str, len: u64) {
+    text(x + 10, y, name, C_TEXT);
+    text(x + 150, y, what, C_MUTED);
+    let mut s = tnew();
+    if len == 0 { tput(&mut s, "missing"); } else { tnum(&mut s, len >> 10); tput(&mut s, " KiB"); }
+    draw_txt(x + 460, y, &s, if len == 0 { C_BAD } else { C_OK });
+}
+
+fn files_click(x: i32, y: i32) {
+    if x < 0 || y < 0 { }
+}
+
+// ───── テキストエディタ / text editor ─────
+struct Editor { buf: [u8; 16384], len: u32, cur: u32, top_line: u32, num: u32, saved: bool }
+shared arena edits: Editor[2];
+
+fn edit_new() -> Option<Id<edits>> {
+    let n = edits.len() as u32 + 1;
+    let e = edits.alloc(Editor { buf: [0; 16384], len: 0, cur: 0, top_line: 0, num: n, saved: true });
+    if let Some(id) = e {
+        let mut t = tnew();
+        tput(&mut t, "Chrox メモ帳 / notes\nCtrl+S: save to RAM file note-");
+        tnum(&mut t, n as u64);
+        tput(&mut t, ".txt   半角/全角: 日本語入力\n\n");
+        edit_insert(id, &t.b, t.n as u64);
+        if let Some(v) = edits.get_mut(id) { v.saved = true; }
+    }
+    e
+}
+
+fn edit_title(e: Id<edits>, t: &mut Txt) {
+    if let Some(v) = edits.get(e) {
+        tput(t, " - note-");
+        tnum(t, v.num as u64);
+        tput(t, ".txt");
+        if !v.saved { tput(t, " *"); }
+    }
+}
+
+fn edit_insert(e: Id<edits>, b: &[u8], n: u64) {
+    if let Some(v) = edits.get_mut(e) {
+        let k = min(n, b.len()) as u32;
+        if v.len + k > 16384 { return; }
+        // 後ろへずらしてから入れる / shift the tail, then insert
+        let mut i = v.len;
+        while i > v.cur {
+            i -= 1;
+            v.buf[(i + k) as usize] = v.buf[i as usize];
+        }
+        for j in 0..k { v.buf[(v.cur + j) as usize] = b[j as u64]; }
+        v.len += k;
+        v.cur += k;
+        v.saved = false;
+    }
+}
+
+fn edit_key(e: Id<edits>, code: u32, ch: u32, mods: u32) {
+    if code == K_CHAR && (mods & MOD_CTRL) != 0 {
+        if ch == 115 || ch == 83 { edit_save(e); }
+        return;
+    }
+    if code == K_CHAR {
+        let b: [u8; 1] = [ch as u8];
+        edit_insert(e, &b, 1);
+        return;
+    }
+    if code == K_ENTER {
+        let b: [u8; 1] = [10];
+        edit_insert(e, &b, 1);
+        return;
+    }
+    if code == K_TAB {
+        let b: [u8; 4] = [32, 32, 32, 32];
+        edit_insert(e, &b, 4);
+        return;
+    }
+    if let Some(v) = edits.get_mut(e) {
+        if code == K_LEFT && v.cur > 0 {
+            v.cur -= 1;
+            while v.cur > 0 && v.buf[v.cur as usize] >= 0x80 && v.buf[v.cur as usize] < 0xc0 { v.cur -= 1; }
+        }
+        if code == K_RIGHT && v.cur < v.len {
+            v.cur += 1;
+            while v.cur < v.len && v.buf[v.cur as usize] >= 0x80 && v.buf[v.cur as usize] < 0xc0 { v.cur += 1; }
+        }
+        if code == K_HOME {
+            while v.cur > 0 && v.buf[(v.cur - 1) as usize] != 10 { v.cur -= 1; }
+        }
+        if code == K_END {
+            while v.cur < v.len && v.buf[v.cur as usize] != 10 { v.cur += 1; }
+        }
+        if code == K_UP {
+            let mut c = v.cur;
+            while c > 0 && v.buf[(c - 1) as usize] != 10 { c -= 1; }
+            if c > 0 {
+                c -= 1;
+                while c > 0 && v.buf[(c - 1) as usize] != 10 { c -= 1; }
+            }
+            v.cur = c;
+        }
+        if code == K_DOWN {
+            let mut c = v.cur;
+            while c < v.len && v.buf[c as usize] != 10 { c += 1; }
+            if c < v.len { c += 1; }
+            v.cur = c;
+        }
+        if code == K_BKSP && v.cur > 0 {
+            let mut s = v.cur - 1;
+            while s > 0 && v.buf[s as usize] >= 0x80 && v.buf[s as usize] < 0xc0 { s -= 1; }
+            let k = v.cur - s;
+            let mut i = s;
+            while i + k < v.len {
+                v.buf[i as usize] = v.buf[(i + k) as usize];
+                i += 1;
+            }
+            v.len -= k;
+            v.cur = s;
+            v.saved = false;
+        }
+        if code == K_DEL && v.cur < v.len {
+            let mut k: u32 = 1;
+            while v.cur + k < v.len && v.buf[(v.cur + k) as usize] >= 0x80 && v.buf[(v.cur + k) as usize] < 0xc0 { k += 1; }
+            let mut i = v.cur;
+            while i + k < v.len {
+                v.buf[i as usize] = v.buf[(i + k) as usize];
+                i += 1;
+            }
+            v.len -= k;
+            v.saved = false;
+        }
+    }
+}
+
+fn edit_save(e: Id<edits>) {
+    let mut name = tnew();
+    let mut ok = false;
+    if let Some(v) = edits.get(e) {
+        tput(&mut name, "note-");
+        tnum(&mut name, v.num as u64);
+        tput(&mut name, ".txt");
+        ok = files_save(&name.b, name.n, &v.buf, v.len);
+    }
+    if ok {
+        if let Some(v) = edits.get_mut(e) { v.saved = true; }
+        let mut m = tnew();
+        tput(&mut m, "saved ");
+        for i in 0..name.n { tbyte(&mut m, name.b[i as usize]); }
+        tput(&mut m, " (RAM file)");
+        toast_txt(&m);
+    } else {
+        toast("save failed: no room for another RAM file");
+    }
+}
+
+fn edit_draw(e: Id<edits>, r: &Rect, focus: bool) {
+    fill(r.x, r.y, r.w, r.h, 0x00fbfcfe);
+    fill(r.x, r.y, 44, r.h, 0x00eef1f6);
+    if let Some(v) = edits.get(e) {
+        let maxw = r.w - 70;
+        let mut x = r.x + 54;
+        let mut y = r.y + 10;
+        let mut line: u32 = 1;
+        let mut ln = tnew();
+        tnum(&mut ln, 1);
+        draw_txt(r.x + 8, y, &ln, C_MUTED);
+        let mut i: u32 = 0;
+        let mut cx = x;
+        let mut cy = y;
+        while i <= v.len {
+            if i == v.cur {
+                cx = x;
+                cy = y;
+            }
+            if i == v.len { break; }
+            let b = v.buf[i as usize];
+            if b == 10 {
+                x = r.x + 54;
+                y += LINE_H;
+                line += 1;
+                if y > r.y + r.h - 20 { break; }
+                let mut l2 = tnew();
+                tnum(&mut l2, line as u64);
+                draw_txt(r.x + 8, y, &l2, C_MUTED);
+                i += 1;
+                continue;
+            }
+            let d = utf8_at(&v.buf, i as u64, v.len as u64);
+            let cp = (d & 0xffff_ffff) as u32;
+            let k = max((d >> 32) as u32, 1);
+            let w = char_w(cp);
+            if x + w > r.x + 54 + maxw {
+                x = r.x + 54;
+                y += LINE_H;
+                if y > r.y + r.h - 20 { break; }
+            }
+            if cp >= 32 { draw_char(x, y, cp, C_TEXT); }
+            x += w;
+            i += k;
+        }
+        if focus {
+            fill(cx, cy, 2, 16, C_ACCENT);
+            ime_inline(cx + 3, cy);
+        }
+    }
+}
+
+// ───── 設定 / settings ─────
+fn set_draw(r: &Rect) {
+    fill(r.x, r.y, r.w, r.h, C_PANEL);
+    let x = r.x + 20;
+    let mut y = r.y + 14;
+    text(x, y, "Audio output (core 1)", C_TEXT);
+    y += 26;
+    let mode = audio_mode();
+    button(x, y, 220, "Bit-perfect stereo", mode == 0);
+    button(x + 232, y, 220, "3D spatial (HRTF)", mode == 1);
+    y += 38;
+    let rate = audio_rate();
+    button(x, y, 100, "44.1 kHz", rate == 44100);
+    button(x + 108, y, 100, "48 kHz", rate == 48000);
+    button(x + 216, y, 100, "96 kHz", rate == 96000);
+    button(x + 324, y, 100, "192 kHz", rate == 192000);
+    y += 46;
+    text(x, y, "Keyboard and input", C_TEXT);
+    y += 26;
+    let jis = layout_is_jis();
+    button(x, y, 160, "JIS (106/109)", jis);
+    button(x + 168, y, 120, "US", !jis);
+    button(x + 296, y, 156, if ime_is_on() { "IME: on (あ)" } else { "IME: off (A)" }, ime_is_on());
+    y += 46;
+    text(x, y, "Network (core 2)", C_TEXT);
+    y += 26;
+    let fw = fw_enabled();
+    button(x, y, 220, if fw { "Firewall: on" } else { "Firewall: off" }, fw);
+    button(x + 232, y, 220, "Renew DHCP lease", false);
+    y += 46;
+    text(x, y, "Browser", C_TEXT);
+    y += 26;
+    button(x, y, 452, "JavaScript default: OFF (QuickJS not bundled)", false);
+    y += 46;
+    let mut s = tnew();
+    tput(&mut s, "Screen: desktop 1280x800 on a ");
+    tnum(&mut s, chrox_fb_real_w() as u64);
+    tbyte(&mut s, 120);
+    tnum(&mut s, chrox_fb_real_h() as u64);
+    tput(&mut s, " framebuffer, scale x");
+    tnum(&mut s, chrox_fb_scale() as u64);
+    draw_txt(x, y, &s, C_MUTED);
+}
+
+fn set_click(x: i32, y: i32) {
+    let bx: i32 = 20;
+    if hit(x, y, bx, 40, 220, 28) { audio_set_mode(0); }
+    if hit(x, y, bx + 232, 40, 220, 28) { audio_set_mode(1); }
+    if hit(x, y, bx, 78, 100, 28) { audio_set_rate(44100); }
+    if hit(x, y, bx + 108, 78, 100, 28) { audio_set_rate(48000); }
+    if hit(x, y, bx + 216, 78, 100, 28) { audio_set_rate(96000); }
+    if hit(x, y, bx + 324, 78, 100, 28) { audio_set_rate(192000); }
+    if hit(x, y, bx, 150, 160, 28) { set_layout(true); }
+    if hit(x, y, bx + 168, 150, 120, 28) { set_layout(false); }
+    if hit(x, y, bx + 296, 150, 156, 28) { ime_toggle(); }
+    if hit(x, y, bx, 222, 220, 28) { fw_set(!fw_enabled()); }
+    if hit(x, y, bx + 232, 222, 220, 28) { net_request_none(NET_DHCP); }
+    if hit(x, y, bx, 294, 452, 28) { toast("QuickJS is not bundled in Chrox 1.0: JavaScript stays off"); }
+    dirty_app(APP_SET);
+    dirty_taskbar();
+}
+
+// ───── Chrox について / about ─────
+fn about_draw(r: &Rect) {
+    vgrad(r.x, r.y, r.w, 120, 0x00203a6e, 0x00142240);
+    fill(r.x, r.y + 120, r.w, r.h - 120, C_PANEL);
+    round_rect(r.x + 24, r.y + 26, 68, 68, 34, C_ACCENT);
+    round_rect(r.x + 38, r.y + 40, 40, 40, 20, 0x00203a6e);
+    fill(r.x + 64, r.y + 52, 30, 16, 0x00203a6e);
+    text(r.x + 112, r.y + 34, "Chrox 1.0", C_WHITE);
+    text(r.x + 112, r.y + 60, "a PC operating system written in Fascon 1.0", 0x00b8c8e8);
+    let x = r.x + 24;
+    let mut y = r.y + 136;
+    let mut p = tnew();
+    tput(&mut p, if chrox_flag(1) != 0 { "personal (not for redistribution)" } else { "oss-public (redistributable)" });
+    label_value(x, y, "build profile", &p);
+    y += 24;
+    let mut b = tnew();
+    tput(&mut b, "Limine, ");
+    tput(&mut b, if chrox_cpu_feature(13) != 0 { "UEFI" } else { "legacy BIOS" });
+    tput(&mut b, ", Multiboot2");
+    label_value(x, y, "boot", &b);
+    y += 24;
+    let mut k = tnew();
+    tput(&mut k, "Fascon 1.0 (arenas with generation-tagged Ids, own trees, mmio)");
+    label_value(x, y, "kernel", &k);
+    y += 24;
+    let mut l = tnew();
+    tput(&mut l, "Apache-2.0; Fascon MIT OR Apache-2.0; Limine BSD-2-Clause");
+    label_value(x, y, "license", &l);
+    y += 24;
+    let mut f = tnew();
+    tput(&mut f, "Noto Sans Mono CJK JP (SIL OFL 1.1)");
+    label_value(x, y, "font", &f);
+    y += 34;
+    text(x, y, "日本語の表示とかな漢字変換に対応しています。", C_TEXT);
+    y += 22;
+    text(x, y, "No GPL code is linked into the kernel.", C_MUTED);
+}

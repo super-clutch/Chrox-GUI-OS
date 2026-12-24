@@ -1,0 +1,2067 @@
+// ───────────── 90_storage.fsc — Chrox 1.0: NVMe, GPT, FAT32 and the two-mode installer ─────────────
+// SPDX-License-Identifier: Apache-2.0
+//
+// examples/kernel_storage.fsc（virtio-blk）の考え方を NVMe へ広げたもの。ディスクから読んだ値（GPT のヘッダ・項目・
+// FAT の BPB・ディレクトリ項目）はすべて信頼せず、CRC32 と範囲の検査を通ったものだけを使う。
+// インストーラは 2 つのモードを持つ:
+//   1. デュアルブート（非破壊）: 既存のパーティションと ESP の既存ファイルには触れない。GPT の空き項目に 2 つ足し
+//      （Chrox システム = FAT32、Chrox データ）、未割り当ての領域だけに書く。ESP には空きクラスタだけを使って
+//      \EFI\chrox\BOOTX64.EFI（Limine）と limine.conf を足す。UEFI の起動項目「Chrox 1.0」を追加し BootOrder の先頭へ。
+//      Limine のメニューから Chrox / Windows / Linux（ESP に見つかったもの）を選べる
+//   2. ディスク全体（クリーン）: 保護 MBR と新しい GPT（ESP・システム・データ）を作り、すべてを書き直す
+// Extends the idea of examples/kernel_storage.fsc (virtio-blk) to NVMe. Nothing read from the disk (GPT headers and
+// entries, the FAT BPB, directory entries) is trusted before CRC32 and range checks. The installer has two modes:
+//   1. dual boot (non-destructive): existing partitions and the files of the ESP are never touched; two entries are added
+//      in free GPT slots (Chrox system = FAT32, Chrox data) and only unallocated space is written; the ESP gets
+//      \EFI\chrox\BOOTX64.EFI (Limine) and limine.conf in free clusters only; a UEFI boot entry "Chrox 1.0" is added in
+//      front of BootOrder; the Limine menu offers Chrox, Windows and the Linux loaders found on the ESP
+//   2. whole disk (clean): a protective MBR and a new GPT (ESP, system, data); everything is written anew
+
+extern "C" fn chrox_efi_path_reset();
+extern "C" fn chrox_efi_path_byte(b: u32);
+extern "C" fn chrox_efi_boot_add(part: u32, start: u64, size: u64, guid_lo: u64, guid_hi: u64) -> u64;
+
+// インストールする中身（Limine が起動モジュールとして読み込んだもの） / the payload (loaded by Limine as boot modules)
+mmio asset_kernel: [u8; 0x400_0000] at 0xffff_c014_0000_0000;
+const KERNEL_BASE: u64 = 0xffff_c014_0000_0000;
+mmio asset_efi: [u8; 0x40_0000] at 0xffff_c018_0000_0000;
+const EFI_BASE: u64 = 0xffff_c018_0000_0000;
+mmio asset_licenses: [u8; 0x10_0000] at 0xffff_c01c_0000_0000;
+const LIC_BASE: u64 = 0xffff_c01c_0000_0000;
+
+const SRC_KERNEL: u32 = 1;
+const SRC_EFI: u32 = 2;
+const SRC_FONT: u32 = 3;
+const SRC_DICT: u32 = 4;
+const SRC_CONF: u32 = 5;
+const SRC_LIC: u32 = 6;
+
+// ───── NVMe ─────
+struct NvmeRegs { cap_lo: u32, cap_hi: u32, vs: u32, intms: u32, intmc: u32, cc: u32, rsvd: u32, csts: u32, nssr: u32,
+                  aqa: u32, asq_lo: u32, asq_hi: u32, acq_lo: u32, acq_hi: u32, pad: [u32; 1010], db: [u32; 64] }
+#[wire(le)] struct NvmeCmd { opc: u8, flags: u8, cid: u16, nsid: u32, rsvd: u64, mptr: u64, prp1: u64, prp2: u64,
+                             cdw10: u32, cdw11: u32, cdw12: u32, cdw13: u32, cdw14: u32, cdw15: u32 }
+#[wire(le)] struct NvmeCpl { dw0: u32, dw1: u32, sqhd: u16, sqid: u16, cid: u16, status: u16 }
+
+dma nasq: [NvmeCmd; 16];
+dma nacq: [NvmeCpl; 16];
+dma nisq: [NvmeCmd; 16];
+dma nicq: [NvmeCpl; 16];
+dma nbuf: [u8; 4096];
+
+struct Disk { ok: bool, bar: u64, dstrd: u32, ss: u32, nsze: u64, model: [u8; 40], serial: [u8; 20], devid: u32,
+              asq: u32, acq: u32, aph: u32, isq: u32, icq: u32, iph: u32, cid: u16, ioerr: u32,
+              gpt: bool, gpt_err: u32, first: u64, last: u64, ents_lba: u64, nents: u32, esz: u32, alt: u64, nparts: u32,
+              armed: u64 }
+shared arena disks: Disk[1];
+
+// GPT の項目（読んだもの） / GPT entries as read
+struct Part { idx: u32, tlo: u64, thi: u64, ulo: u64, uhi: u64, first: u64, last: u64, name: [u8; 72], nlen: u32 }
+shared arena gparts: Part[128];
+
+// GPT の生の項目配列と見出し（16 KiB + 512） / the raw entry array and header
+struct GptBuf { e: [u8; 16384], orig: [u8; 16384], h: [u8; 512] }
+shared arena gbufs: GptBuf[1];
+
+// インストーラの記録（画面とターミナル） / the installer log (screen and terminal)
+struct ILog { b: [u8; 2400], len: [u8; 12], n: u32 }
+shared arena ilogs: ILog[1];
+
+// limine.conf を組み立てる場所 / where limine.conf is assembled
+struct Conf { b: [u8; 4096], n: u32 }
+shared arena confs: Conf[1];
+
+fn disk_state_init() {
+    disks.alloc(Disk { ok: false, bar: 0, dstrd: 0, ss: 512, nsze: 0, model: [0; 40], serial: [0; 20], devid: 0,
+                       asq: 0, acq: 0, aph: 1, isq: 0, icq: 0, iph: 1, cid: 0, ioerr: 0,
+                       gpt: false, gpt_err: 0, first: 0, last: 0, ents_lba: 0, nents: 0, esz: 0, alt: 0, nparts: 0, armed: 0 });
+    gbufs.alloc(GptBuf { e: [0; 16384], orig: [0; 16384], h: [0; 512] });
+    ilogs.alloc(ILog { b: [0; 2400], len: [0; 12], n: 0 });
+    confs.alloc(Conf { b: [0; 4096], n: 0 });
+    fats.alloc(Fat { base: 0, ss: 512, spc: 1, rsvd: 32, nfats: 2, fatsz: 0, root: 2, data: 0, nclus: 0, hint: 3,
+                     freec: 0, fsinfo: 1, cblk: 0xffff_ffff_ffff_ffff, cache: [0; 4096], dirty: false, ok: false });
+    if nvme_init() { gpt_read(); }
+}
+
+// ───── バイト列の小道具 / byte helpers ─────
+fn le16(b: &[u8], o: u64) -> u32 {
+    if o + 2 > b.len() { return 0; }
+    (b[o] as u32) | ((b[o + 1] as u32) << 8)
+}
+
+fn le32(b: &[u8], o: u64) -> u32 {
+    if o + 4 > b.len() { return 0; }
+    (b[o] as u32) | ((b[o + 1] as u32) << 8) | ((b[o + 2] as u32) << 16) | ((b[o + 3] as u32) << 24)
+}
+
+fn le64(b: &[u8], o: u64) -> u64 { (le32(b, o) as u64) | ((le32(b, o + 4) as u64) << 32) }
+
+fn put16(b: &mut [u8], o: u64, v: u32) {
+    if o + 2 > b.len() { return; }
+    b[o] = (v & 255) as u8;
+    b[o + 1] = ((v >> 8) & 255) as u8;
+}
+
+fn put32(b: &mut [u8], o: u64, v: u32) {
+    if o + 4 > b.len() { return; }
+    b[o] = (v & 255) as u8;
+    b[o + 1] = ((v >> 8) & 255) as u8;
+    b[o + 2] = ((v >> 16) & 255) as u8;
+    b[o + 3] = ((v >> 24) & 255) as u8;
+}
+
+fn put64(b: &mut [u8], o: u64, v: u64) {
+    put32(b, o, (v & 0xffff_ffff) as u32);
+    put32(b, o + 4, (v >> 32) as u32);
+}
+
+// CRC32（IEEE、反転） / CRC32 (IEEE, reflected)
+fn crc32(b: &[u8], off: u64, len: u64) -> u32 {
+    let mut c: u32 = 0xffff_ffff;
+    let mut i: u64 = 0;
+    while i < len && off + i < b.len() {
+        c = c ^ (b[off + i] as u32);
+        for _k in 0..8 {
+            if (c & 1) != 0 { c = (c >> 1) ^ 0xedb8_8320; } else { c = c >> 1; }
+        }
+        i += 1;
+    }
+    c ^ 0xffff_ffff
+}
+
+// ───── NVMe の命令 / NVMe commands ─────
+fn nv_wait_ready(bar: u64, want: u32, limit: u64) -> bool {
+    let r = bind_mmio(NvmeRegs, bar);
+    let t0 = timer_now();
+    while timer_now() - t0 < limit {
+        let st = r.csts;
+        if st == 0xffff_ffff { return false; }
+        if (st & 1) == want { return true; }
+        cpu_relax();
+    }
+    false
+}
+
+// 管理キュー（0）か I/O キュー（1）へ 1 つ出して完了を待つ。戻り値 = 状態（0 = 成功、0xffff = 時間切れ）
+// submit one command on the admin queue (0) or the I/O queue (1) and wait; returns the status (0 = ok, 0xffff = timeout)
+fn nv_cmd(q: u32, opc: u8, nsid: u32, prp1: u64, c10: u32, c11: u32, c12: u32) -> u32 {
+    let mut bar: u64 = 0;
+    let mut dstrd: u32 = 0;
+    let mut tail: u32 = 0;
+    let mut head: u32 = 0;
+    let mut ph: u32 = 1;
+    let mut cid: u16 = 0;
+    for d in disks {
+        bar = disks[d].bar;
+        dstrd = disks[d].dstrd;
+        tail = if q == 0 { disks[d].asq } else { disks[d].isq };
+        head = if q == 0 { disks[d].acq } else { disks[d].icq };
+        ph = if q == 0 { disks[d].aph } else { disks[d].iph };
+        disks[d].cid = disks[d].cid.wrapping_add(1);
+        cid = disks[d].cid;
+    }
+    if bar == 0 { return 0xffff; }
+    let i = tail as usize;
+    if q == 0 {
+        nasq[i].opc = opc;
+        nasq[i].flags = 0;
+        nasq[i].cid = cid;
+        nasq[i].nsid = nsid;
+        nasq[i].rsvd = 0;
+        nasq[i].mptr = 0;
+        nasq[i].prp1 = prp1;
+        nasq[i].prp2 = 0;
+        nasq[i].cdw10 = c10;
+        nasq[i].cdw11 = c11;
+        nasq[i].cdw12 = c12;
+        nasq[i].cdw13 = 0;
+        nasq[i].cdw14 = 0;
+        nasq[i].cdw15 = 0;
+    } else {
+        nisq[i].opc = opc;
+        nisq[i].flags = 0;
+        nisq[i].cid = cid;
+        nisq[i].nsid = nsid;
+        nisq[i].rsvd = 0;
+        nisq[i].mptr = 0;
+        nisq[i].prp1 = prp1;
+        nisq[i].prp2 = 0;
+        nisq[i].cdw10 = c10;
+        nisq[i].cdw11 = c11;
+        nisq[i].cdw12 = c12;
+        nisq[i].cdw13 = 0;
+        nisq[i].cdw14 = 0;
+        nisq[i].cdw15 = 0;
+    }
+    let nt = (tail + 1) % 16;
+    let r = bind_mmio(NvmeRegs, bar);
+    r.db[((2 * q) << dstrd) as usize] = nt;
+    let t0 = timer_now();
+    let mut status: u32 = 0xffff;
+    while timer_now() - t0 < ms(5000) {
+        let st = if q == 0 { nacq[head as usize].status as u32 } else { nicq[head as usize].status as u32 };
+        if (st & 1) == ph {
+            status = (st >> 1) & 0x7fff;
+            break;
+        }
+        cpu_relax();
+    }
+    let mut nh = head;
+    let mut nph = ph;
+    if status != 0xffff {
+        nh = (head + 1) % 16;
+        if nh == 0 { nph = ph ^ 1; }
+        r.db[((2 * q + 1) << dstrd) as usize] = nh;
+    }
+    for d in disks {
+        if q == 0 {
+            disks[d].asq = nt;
+            disks[d].acq = nh;
+            disks[d].aph = nph;
+        } else {
+            disks[d].isq = nt;
+            disks[d].icq = nh;
+            disks[d].iph = nph;
+        }
+        if status != 0 { disks[d].ioerr += 1; }
+    }
+    status
+}
+
+fn nvme_init() -> bool {
+    let pi = chrox_pci_find(1, 8, 2, 0);
+    if pi == 0xffff_ffff { return false; }
+    let bar = chrox_pci_bar(pi, 0);
+    if bar == 0 || chrox_pci_bar_size(pi, 0) < 0x2000 { return false; }
+    chrox_pci_enable(pi);
+    let r = bind_mmio(NvmeRegs, bar);
+    let cap_lo = r.cap_lo;
+    let cap_hi = r.cap_hi;
+    let to = max((cap_lo >> 24) & 0xff, 1) as u64;
+    let dstrd = cap_hi & 15;
+    let mqes = (cap_lo & 0xffff) + 1;
+    if dstrd > 4 || mqes < 16 {
+        print_str("[disk] NVMe: unsupported doorbell stride or queue size");
+        return false;
+    }
+    if (r.cc & 1) != 0 {
+        r.cc = r.cc & 0xffff_fffe;
+        if !nv_wait_ready(bar, 0, ms(500) * to) { return false; }
+    }
+    for k in 0..16 {
+        nacq[k].status = 0;
+        nicq[k].status = 0;
+    }
+    r.aqa = (15 << 16) | 15;
+    let sq = nasq.phys();
+    let cq = nacq.phys();
+    r.asq_lo = (sq & 0xffff_ffff) as u32;
+    r.asq_hi = (sq >> 32) as u32;
+    r.acq_lo = (cq & 0xffff_ffff) as u32;
+    r.acq_hi = (cq >> 32) as u32;
+    r.cc = (4 << 20) | (6 << 16) | 1;
+    if !nv_wait_ready(bar, 1, ms(500) * to) || (r.csts & 2) != 0 {
+        print_str("[disk] NVMe: the controller did not become ready");
+        return false;
+    }
+    for d in disks {
+        disks[d].bar = bar;
+        disks[d].dstrd = dstrd;
+        disks[d].devid = chrox_pci_id(pi);
+    }
+    // コントローラの識別（型番・製造番号） / identify the controller (model, serial)
+    if nv_cmd(0, 0x06, 0, nbuf.phys(), 1, 0, 0) != 0 { return false; }
+    let mut model: [u8; 40] = [0; 40];
+    let mut serial: [u8; 20] = [0; 20];
+    for k in 0..40 { model[k] = nbuf[24 + k]; }
+    for k in 0..20 { serial[k] = nbuf[4 + k]; }
+    // 名前空間 1 / namespace 1
+    if nv_cmd(0, 0x06, 1, nbuf.phys(), 0, 0, 0) != 0 { return false; }
+    let mut idn: [u8; 4096] = [0; 4096];
+    for k in 0..4096 { idn[k] = nbuf[k]; }
+    let nsze = le64(&idn, 0);
+    let fl = (idn[26] & 15) as u64;
+    let lbads = (le32(&idn, 128 + fl * 4) >> 16) & 0xff;
+    if nsze == 0 || (lbads != 9 && lbads != 12) {
+        print_str("[disk] NVMe: namespace 1 is empty or uses an unsupported sector size");
+        return false;
+    }
+    // I/O キュー 1（完了 → 提出の順） / I/O queue 1 (completion queue first)
+    if nv_cmd(0, 0x05, 0, nicq.phys(), (15 << 16) | 1, 1, 0) != 0 { return false; }
+    if nv_cmd(0, 0x01, 0, nisq.phys(), (15 << 16) | 1, (1 << 16) | 1, 0) != 0 { return false; }
+    let one: u32 = 1;
+    for d in disks {
+        disks[d].ok = true;
+        disks[d].ss = one << lbads;
+        disks[d].nsze = nsze;
+        disks[d].model = model;
+        disks[d].serial = serial;
+    }
+    let mut t = tnew();
+    tput(&mut t, "[disk] NVMe ");
+    dtrim(&mut t, &model, 40);
+    tput(&mut t, ", ");
+    tnum(&mut t, nsze * (one << lbads) as u64 / 1048576);
+    tput(&mut t, " MiB, ");
+    tnum(&mut t, (one << lbads) as u64);
+    tput(&mut t, "-byte sectors");
+    klog_txt(&t);
+    true
+}
+
+// 後ろの空白を落として足す / append without the trailing spaces
+fn dtrim(t: &mut Txt, b: &[u8], n: u64) {
+    let mut e = min(n, b.len());
+    while e > 0 && (b[e - 1] == 32 || b[e - 1] == 0) { e -= 1; }
+    for k in 0..e {
+        let c = b[k];
+        tbyte(t, if c >= 32 && c < 127 { c } else { 63 });
+    }
+}
+
+fn dss() -> u32 { let mut v: u32 = 512; for d in disks { v = disks[d].ss; } v }
+fn dnsze() -> u64 { let mut v: u64 = 0; for d in disks { v = disks[d].nsze; } v }
+fn disk_ok() -> bool { let mut v = false; for d in disks { v = disks[d].ok; } v }
+
+// lba から 4096 バイト（ディスクの終わりでは短く）を読む / read 4096 bytes from lba (fewer at the end of the disk)
+// 書き込みの柵: 有効な間、許した範囲の外への書き込みはすべて断る（デュアルブートの安全網）
+// the write fence: while on, every write outside the allowed ranges is refused (the safety net of the dual-boot mode)
+struct Fence { on: bool, n: u32, lo: [u64; 8], hi: [u64; 8], hits: u32 }
+shared arena fences: Fence[1];
+
+fn fence_on(on: bool) {
+    if fences.len() == 0 { fences.alloc(Fence { on: false, n: 0, lo: [0; 8], hi: [0; 8], hits: 0 }); }
+    for f in fences {
+        fences[f].on = on;
+        fences[f].n = 0;
+        fences[f].hits = 0;
+    }
+}
+
+fn fence_allow(lo: u64, hi: u64) {
+    for f in fences {
+        let n = fences[f].n;
+        if n < 8 {
+            fences[f].lo[n as usize] = lo;
+            fences[f].hi[n as usize] = hi;
+            fences[f].n = n + 1;
+        }
+    }
+}
+
+fn fence_ok(lba: u64, n: u64) -> bool {
+    let mut ok = true;
+    for f in fences {
+        if fences[f].on {
+            ok = false;
+            for k in 0..fences[f].n {
+                if lba >= fences[f].lo[k as usize] && lba + n - 1 <= fences[f].hi[k as usize] { ok = true; }
+            }
+            if !ok { fences[f].hits += 1; }
+        }
+    }
+    ok
+}
+
+fn fence_hits() -> u32 { let mut v: u32 = 0; for f in fences { v = fences[f].hits; } v }
+
+fn blk_read(lba: u64, out: &mut [u8; 4096]) -> bool {
+    let ss = dss() as u64;
+    let nsze = dnsze();
+    if lba >= nsze { return false; }
+    let n = min(4096 / ss, nsze - lba);
+    if nv_cmd(1, 0x02, 1, nbuf.phys(), (lba & 0xffff_ffff) as u32, (lba >> 32) as u32, (n - 1) as u32) != 0 { return false; }
+    for k in 0..(n * ss) { out[k] = nbuf[k]; }
+    true
+}
+
+// data の先頭 bytes（セクタの倍数、4096 まで）を lba へ書く / write the first bytes of data (whole sectors, up to 4096)
+fn blk_write(lba: u64, data: &[u8; 4096], bytes: u64) -> bool {
+    let ss = dss() as u64;
+    let n = min(bytes, 4096) / ss;
+    let nsze = dnsze();
+    if n == 0 || lba >= nsze || n > nsze - lba { return false; }
+    if !fence_ok(lba, n) {
+        let mut x = tnew();
+        tput(&mut x, "[disk] write REFUSED by the fence at sector ");
+        tnum(&mut x, lba);
+        klog_txt(&x);
+        return false;
+    }
+    for k in 0..(n * ss) { nbuf[k] = data[k]; }
+    nv_cmd(1, 0x01, 1, nbuf.phys(), (lba & 0xffff_ffff) as u32, (lba >> 32) as u32, (n - 1) as u32) == 0
+}
+
+fn blk_zero(lba: u64, sectors: u64) -> bool {
+    let ss = dss() as u64;
+    let per = 4096 / ss;
+    let z: [u8; 4096] = [0; 4096];
+    let mut done: u64 = 0;
+    while done < sectors {
+        let n = min(per, sectors - done);
+        if !blk_write(lba + done, &z, n * ss) { return false; }
+        done += n;
+    }
+    true
+}
+
+fn nv_flush() { nv_cmd(1, 0x00, 1, 0, 0, 0, 0); }
+
+// ───── GPT ─────
+const GPT_SIG: u64 = 0x5452_4150_2049_4645;
+
+// 種類の GUID（ディスク上のバイト順で前半 / 後半の u64） / type GUIDs (on-disk byte order, low and high u64)
+const T_ESP_LO: u64 = 0x11d2_f81f_c12a_7328;
+const T_ESP_HI: u64 = 0x3bc9_3ec9_a000_4bba;
+const T_MSDATA_LO: u64 = 0x4433_b9e5_ebd0_a0a2;
+const T_MSDATA_HI: u64 = 0xc799_26b7_b668_c087;
+const T_MSR_LO: u64 = 0x4db8_0b5c_e3c9_e316;
+const T_MSR_HI: u64 = 0xae15_02f0_2df9_7d81;
+const T_WINRE_LO: u64 = 0x4d40_06d1_de94_bba4;
+const T_WINRE_HI: u64 = 0xacd6_7901_d5bf_6aa1;
+const T_LINUX_LO: u64 = 0x4772_8483_0fc6_3daf;
+const T_LINUX_HI: u64 = 0xe47d_47d8_693d_798e;
+const T_SWAP_LO: u64 = 0x43c4_a4ab_0657_fd6d;
+const T_SWAP_HI: u64 = 0x4f4f_4bc8_3309_e584;
+const T_BIOS_LO: u64 = 0x6e6f_6449_2168_6148;
+const T_BIOS_HI: u64 = 0x4946_4564_6565_4e74;
+const T_CHROX_LO: u64 = 0x4c78_6f25_897e_827a;
+const T_CHROX_HI: u64 = 0x643a_5de0_51de_df9f;
+const T_CDATA_LO: u64 = 0x49f9_fdca_c7de_f388;
+const T_CDATA_HI: u64 = 0x981b_7df6_fefd_3fae;
+
+fn type_name(lo: u64, hi: u64) -> Str {
+    if lo == T_ESP_LO && hi == T_ESP_HI { "EFI system (ESP)" }
+    else if lo == T_MSDATA_LO && hi == T_MSDATA_HI { "Windows / basic data" }
+    else if lo == T_MSR_LO && hi == T_MSR_HI { "Microsoft reserved" }
+    else if lo == T_WINRE_LO && hi == T_WINRE_HI { "Windows recovery" }
+    else if lo == T_LINUX_LO && hi == T_LINUX_HI { "Linux filesystem" }
+    else if lo == T_SWAP_LO && hi == T_SWAP_HI { "Linux swap" }
+    else if lo == T_BIOS_LO && hi == T_BIOS_HI { "BIOS boot" }
+    else if lo == T_CHROX_LO && hi == T_CHROX_HI { "Chrox system" }
+    else if lo == T_CDATA_LO && hi == T_CDATA_HI { "Chrox data" }
+    else { "other" }
+}
+
+// GPT を読んで検査する（失敗は gpt_err: 1 = 署名なし、2 = 見出しの CRC、3 = 項目の CRC、4 = 範囲、5 = 読めない）
+// read and check the GPT (gpt_err: 1 = no signature, 2 = header CRC, 3 = entry CRC, 4 = out of range, 5 = I/O)
+fn gpt_read() -> bool {
+    let mut old: [Option<Id<gparts>>; 128] = [None; 128];
+    let mut no: usize = 0;
+    for p in gparts {
+        if no < 128 {
+            old[no] = Some(p);
+            no += 1;
+        }
+    }
+    for k in 0..no {
+        if let Some(p) = old[k] { gparts.free(p); }
+    }
+    let e = gpt_check();
+    for d in disks {
+        disks[d].gpt = e == 0;
+        disks[d].gpt_err = e;
+    }
+    if e != 0 { return false; }
+    // 項目を表へ / entries into the table
+    let mut nents: u32 = 0;
+    let mut esz: u32 = 128;
+    for d in disks {
+        nents = disks[d].nents;
+        esz = disks[d].esz;
+    }
+    let mut count: u32 = 0;
+    for g in gbufs {
+        for i in 0..nents {
+            let o = (i as u64) * (esz as u64);
+            let tlo = le64(&gbufs[g].e, o);
+            let thi = le64(&gbufs[g].e, o + 8);
+            if tlo != 0 || thi != 0 {
+                let mut name: [u8; 72] = [0; 72];
+                let mut nl: u32 = 0;
+                // UTF-16LE の名前を UTF-8 へ（BMP だけ） / the UTF-16LE name to UTF-8 (BMP only)
+                let mut k: u64 = 0;
+                while k < 36 && nl < 66 {
+                    let c = le16(&gbufs[g].e, o + 56 + k * 2);
+                    if c == 0 { break; }
+                    if c < 0x80 {
+                        name[nl as usize] = c as u8;
+                        nl += 1;
+                    } else if c < 0x800 {
+                        name[nl as usize] = (0xc0 | (c >> 6)) as u8;
+                        name[(nl + 1) as usize] = (0x80 | (c & 63)) as u8;
+                        nl += 2;
+                    } else {
+                        name[nl as usize] = (0xe0 | (c >> 12)) as u8;
+                        name[(nl + 1) as usize] = (0x80 | ((c >> 6) & 63)) as u8;
+                        name[(nl + 2) as usize] = (0x80 | (c & 63)) as u8;
+                        nl += 3;
+                    }
+                    k += 1;
+                }
+                gparts.alloc(Part { idx: i, tlo: tlo, thi: thi, ulo: le64(&gbufs[g].e, o + 16), uhi: le64(&gbufs[g].e, o + 24),
+                                    first: le64(&gbufs[g].e, o + 32), last: le64(&gbufs[g].e, o + 40), name: name, nlen: nl });
+                count += 1;
+            }
+        }
+    }
+    for d in disks { disks[d].nparts = count; }
+    true
+}
+
+fn gpt_check() -> u32 {
+    if !disk_ok() { return 5; }
+    let ss = dss() as u64;
+    let nsze = dnsze();
+    let mut b: [u8; 4096] = [0; 4096];
+    if !blk_read(1, &mut b) { return 5; }
+    if le64(&b, 0) != GPT_SIG { return 1; }
+    let hsz = le32(&b, 12) as u64;
+    if hsz < 92 || hsz > ss || hsz > 512 { return 2; }
+    let want = le32(&b, 16);
+    let mut h: [u8; 512] = [0; 512];
+    for k in 0..hsz { h[k] = b[k]; }
+    h[16] = 0;
+    h[17] = 0;
+    h[18] = 0;
+    h[19] = 0;
+    if crc32(&h, 0, hsz) != want { return 2; }
+    h[16] = b[16];
+    h[17] = b[17];
+    h[18] = b[18];
+    h[19] = b[19];
+    let first = le64(&b, 40);
+    let last = le64(&b, 48);
+    let elba = le64(&b, 72);
+    let nents = le32(&b, 80);
+    let esz = le32(&b, 84);
+    let ecrc = le32(&b, 88);
+    let alt = le64(&b, 32);
+    if esz < 128 || esz > 512 || nents == 0 || (nents as u64) * (esz as u64) > 16384 || first > last || last >= nsze || elba < 2 || elba >= nsze || alt >= nsze {
+        return 4;
+    }
+    let total = (nents as u64) * (esz as u64);
+    let mut ok = true;
+    for g in gbufs {
+        gbufs[g].e = [0; 16384];
+        gbufs[g].h = h;
+    }
+    let mut off: u64 = 0;
+    while off < total {
+        let mut c: [u8; 4096] = [0; 4096];
+        if !blk_read(elba + off / ss, &mut c) { ok = false; }
+        for g in gbufs {
+            for k in 0..4096 {
+                if off + k < 16384 { gbufs[g].e[off + k] = c[k]; }
+            }
+        }
+        off += 4096;
+    }
+    if !ok { return 5; }
+    let mut crc_ok = false;
+    for g in gbufs {
+        crc_ok = crc32(&gbufs[g].e, 0, total) == ecrc;
+        gbufs[g].orig = gbufs[g].e;
+    }
+    if !crc_ok { return 3; }
+    for d in disks {
+        disks[d].first = first;
+        disks[d].last = last;
+        disks[d].ents_lba = elba;
+        disks[d].nents = nents;
+        disks[d].esz = esz;
+        disks[d].alt = alt;
+    }
+    0
+}
+
+// 予備の GPT（ディスクの最後）も読めて正しいか / is the backup GPT (end of the disk) readable and valid
+fn gpt_backup_ok() -> bool {
+    let mut alt: u64 = 0;
+    for d in disks { alt = disks[d].alt; }
+    let mut b: [u8; 4096] = [0; 4096];
+    if alt == 0 || !blk_read(alt, &mut b) { return false; }
+    if le64(&b, 0) != GPT_SIG { return false; }
+    let hsz = le32(&b, 12) as u64;
+    if hsz < 92 || hsz > 512 { return false; }
+    let want = le32(&b, 16);
+    let mut h: [u8; 512] = [0; 512];
+    for k in 0..hsz { h[k] = b[k]; }
+    h[16] = 0;
+    h[17] = 0;
+    h[18] = 0;
+    h[19] = 0;
+    crc32(&h, 0, hsz) == want && le64(&b, 24) == alt
+}
+
+// 項目の配列（gbufs.e）と見出しを、主と予備の両方へ書く / write the entry array (gbufs.e) and both headers
+fn gpt_write(disk_lo: u64, disk_hi: u64, fresh: bool) -> bool {
+    let ss = dss() as u64;
+    let nsze = dnsze();
+    let mut first: u64 = 0;
+    let mut last: u64 = 0;
+    let mut nents: u32 = 128;
+    let mut esz: u32 = 128;
+    let mut elba: u64 = 2;
+    for d in disks {
+        first = disks[d].first;
+        last = disks[d].last;
+        nents = disks[d].nents;
+        esz = disks[d].esz;
+        elba = disks[d].ents_lba;
+    }
+    let total = (nents as u64) * (esz as u64);
+    let esec = (total + ss - 1) / ss;
+    let alt = nsze - 1;
+    let alt_elba = alt - esec;
+    let mut ecrc: u32 = 0;
+    for g in gbufs { ecrc = crc32(&gbufs[g].e, 0, total); }
+    // 見出し: 作り直すときは新しく、そうでなければ読んだものの必要な所だけ変える
+    // the header: new for a fresh table, else the one read with only the needed fields changed
+    let mut h: [u8; 512] = [0; 512];
+    let mut dlo = disk_lo;
+    let mut dhi = disk_hi;
+    if !fresh {
+        for g in gbufs { h = gbufs[g].h; }
+        dlo = le64(&h, 56);
+        dhi = le64(&h, 64);
+    }
+    for pass in 0..2 {
+        let primary = pass == 0;
+        let mut hh: [u8; 512] = [0; 512];
+        put64(&mut hh, 0, GPT_SIG);
+        put32(&mut hh, 8, 0x0001_0000);
+        put32(&mut hh, 12, 92);
+        put64(&mut hh, 24, if primary { 1 } else { alt });
+        put64(&mut hh, 32, if primary { alt } else { 1 });
+        put64(&mut hh, 40, first);
+        put64(&mut hh, 48, last);
+        put64(&mut hh, 56, dlo);
+        put64(&mut hh, 64, dhi);
+        put64(&mut hh, 72, if primary { elba } else { alt_elba });
+        put32(&mut hh, 80, nents);
+        put32(&mut hh, 84, esz);
+        put32(&mut hh, 88, ecrc);
+        let c = crc32(&hh, 0, 92);
+        put32(&mut hh, 16, c);
+        // 項目の配列 / the entry array
+        let base = if primary { elba } else { alt_elba };
+        let mut off: u64 = 0;
+        while off < total {
+            let mut chunk: [u8; 4096] = [0; 4096];
+            for g in gbufs {
+                for k in 0..4096 {
+                    if off + k < 16384 { chunk[k] = gbufs[g].e[off + k]; }
+                }
+            }
+            let n = min(4096, ((total - off + ss - 1) / ss) * ss);
+            if !blk_write(base + off / ss, &chunk, n) { return false; }
+            off += 4096;
+        }
+        // 見出しのセクタ（残りはゼロ） / the header sector (zeros after the header)
+        let mut hs: [u8; 4096] = [0; 4096];
+        for k in 0..92 { hs[k] = hh[k]; }
+        if !blk_write(if primary { 1 } else { alt }, &hs, ss) { return false; }
+    }
+    true
+}
+
+// ───── 空き領域 / free space ─────
+// 1 MiB に揃えた最大の空き [lo, hi]（セクタ）。なければ hi < lo / the largest 1 MiB-aligned free range [lo, hi]
+struct Gap { lo: u64, hi: u64 }
+
+fn largest_gap() -> Gap {
+    let ss = dss() as u64;
+    let align = 1048576 / ss;
+    let mut first: u64 = 0;
+    let mut last: u64 = 0;
+    for d in disks {
+        first = disks[d].first;
+        last = disks[d].last;
+    }
+    // 使用中の範囲を開始順に / used ranges by start
+    let mut s: [u64; 128] = [0; 128];
+    let mut e: [u64; 128] = [0; 128];
+    let mut n: usize = 0;
+    for p in gparts {
+        if n < 128 {
+            s[n] = gparts[p].first;
+            e[n] = gparts[p].last;
+            n += 1;
+        }
+    }
+    for i in 0..n {
+        for j in (i + 1)..n {
+            if s[j] < s[i] {
+                let a = s[i];
+                s[i] = s[j];
+                s[j] = a;
+                let b = e[i];
+                e[i] = e[j];
+                e[j] = b;
+            }
+        }
+    }
+    let mut best = Gap { lo: 1, hi: 0 };
+    let mut cur = first;
+    for i in 0..(n + 1) {
+        let stop = if i < n { s[i] } else { last + 1 };
+        let lo = (cur + align - 1) / align * align;
+        if stop > lo + align {
+            let hi = stop - 1;
+            if best.hi < best.lo || hi - lo > best.hi - best.lo { best = Gap { lo: lo, hi: hi }; }
+        }
+        if i < n && e[i] + 1 > cur { cur = e[i] + 1; }
+    }
+    best
+}
+
+// ───── FAT32 ─────
+struct Fat { base: u64, ss: u32, spc: u32, rsvd: u32, nfats: u32, fatsz: u32, root: u32, data: u64, nclus: u32, hint: u32,
+             freec: u32, fsinfo: u32, cblk: u64, cache: [u8; 4096], dirty: bool, ok: bool }
+shared arena fats: Fat[1];
+
+struct FatGeo { ss: u32, spc: u32, rsvd: u32, nfats: u32, fatsz: u32, root: u32, data: u64, nclus: u32, fsinfo: u32 }
+
+fn fat_geo() -> FatGeo {
+    let mut g = FatGeo { ss: 512, spc: 1, rsvd: 32, nfats: 2, fatsz: 0, root: 2, data: 0, nclus: 0, fsinfo: 1 };
+    for f in fats {
+        g = FatGeo { ss: fats[f].ss, spc: fats[f].spc, rsvd: fats[f].rsvd, nfats: fats[f].nfats, fatsz: fats[f].fatsz,
+                     root: fats[f].root, data: fats[f].data, nclus: fats[f].nclus, fsinfo: fats[f].fsinfo };
+    }
+    g
+}
+
+fn fat_base() -> u64 { let mut v: u64 = 0; for f in fats { v = fats[f].base; } v }
+
+// パーティションの FAT32 を開く（BPB を検査） / open the FAT32 of a partition (BPB checked)
+fn fat_mount(base: u64, sectors: u64) -> bool {
+    fat_flush();
+    let mut b: [u8; 4096] = [0; 4096];
+    if !blk_read(base, &mut b) { return false; }
+    let bps = le16(&b, 11);
+    let spc = b[13] as u32;
+    let rsvd = le16(&b, 14);
+    let nf = b[16] as u32;
+    let rootent = le16(&b, 17);
+    let fatsz16 = le16(&b, 22);
+    let tot = if le16(&b, 19) != 0 { le16(&b, 19) as u64 } else { le32(&b, 32) as u64 };
+    let fatsz = le32(&b, 36);
+    let root = le32(&b, 44);
+    let fsinfo = le16(&b, 48);
+    let ss = dss();
+    let sig_ok = b[510] == 0x55 && b[511] == 0xaa;
+    if !sig_ok || bps != ss || spc == 0 || (spc & (spc - 1)) != 0 || rsvd == 0 || nf == 0 || nf > 2 || rootent != 0 || fatsz16 != 0
+        || fatsz == 0 || root < 2 || tot == 0 || tot > sectors {
+        return false;
+    }
+    let data = (rsvd as u64) + (nf as u64) * (fatsz as u64);
+    if data >= tot { return false; }
+    let nclus = ((tot - data) / (spc as u64)) as u32;
+    // UEFI のファームウェア（EDK2）と同じく、65525 未満のクラスタ数の FAT32 は壊れているとみなす
+    // as UEFI firmware (EDK2) does, a FAT32 with fewer than 65525 clusters is treated as corrupted
+    if nclus < 65525 || (nclus as u64) + 2 > (fatsz as u64) * (ss as u64) / 4 || root >= nclus + 2 { return false; }
+    for f in fats {
+        fats[f].base = base;
+        fats[f].ss = ss;
+        fats[f].spc = spc;
+        fats[f].rsvd = rsvd;
+        fats[f].nfats = nf;
+        fats[f].fatsz = fatsz;
+        fats[f].root = root;
+        fats[f].data = base + data;
+        fats[f].nclus = nclus;
+        fats[f].hint = 3;
+        fats[f].fsinfo = fsinfo;
+        fats[f].cblk = 0xffff_ffff_ffff_ffff;
+        fats[f].dirty = false;
+        fats[f].ok = true;
+    }
+    true
+}
+
+// FAT の 4 KiB ブロック k をキャッシュへ / bring 4 KiB block k of the first FAT into the cache
+fn fat_load(k: u64) -> bool {
+    let mut cur: u64 = 0;
+    for f in fats { cur = fats[f].cblk; }
+    if cur == k { return true; }
+    fat_flush();
+    let g = fat_geo();
+    let ss = g.ss as u64;
+    let lba = fat_base() + (g.rsvd as u64) + k * (4096 / ss);
+    let mut b: [u8; 4096] = [0; 4096];
+    if !blk_read(lba, &mut b) { return false; }
+    for f in fats {
+        fats[f].cache = b;
+        fats[f].cblk = k;
+        fats[f].dirty = false;
+    }
+    true
+}
+
+// 変えた FAT のブロックを、すべての FAT の写しへ書く / write the changed FAT block to every FAT copy
+fn fat_flush() {
+    let mut dirty = false;
+    let mut k: u64 = 0;
+    let mut b: [u8; 4096] = [0; 4096];
+    for f in fats {
+        dirty = fats[f].dirty;
+        k = fats[f].cblk;
+        b = fats[f].cache;
+        fats[f].dirty = false;
+    }
+    if !dirty { return; }
+    let g = fat_geo();
+    let ss = g.ss as u64;
+    let fat_bytes = (g.fatsz as u64) * ss;
+    let n = min(4096, fat_bytes - k * 4096);
+    for c in 0..g.nfats {
+        let lba = fat_base() + (g.rsvd as u64) + (c as u64) * (g.fatsz as u64) + k * (4096 / ss);
+        blk_write(lba, &b, n);
+    }
+}
+
+fn fat_get(c: u32) -> u32 {
+    if clus_ok(c) == 0 { return 0x0fff_ffff; }
+    let off = (c as u64) * 4;
+    if !fat_load(off / 4096) { return 0x0fff_fff7; }
+    let mut v: u32 = 0;
+    for f in fats { v = le32(&fats[f].cache, off % 4096) & 0x0fff_ffff; }
+    v
+}
+
+fn fat_set(c: u32, v: u32) {
+    if clus_ok(c) == 0 { return; }
+    let off = (c as u64) * 4;
+    if !fat_load(off / 4096) { return; }
+    for f in fats {
+        let old = le32(&fats[f].cache, off % 4096);
+        put32(&mut fats[f].cache, off % 4096, (old & 0xf000_0000) | (v & 0x0fff_ffff));
+        fats[f].dirty = true;
+    }
+}
+
+// 空きクラスタを 1 つ取り、prev の後ろへつなぐ（0 = 空きなし） / take a free cluster and link it after prev (0 = full)
+fn fat_alloc(prev: u32) -> u32 {
+    let g = fat_geo();
+    let mut hint: u32 = 3;
+    for f in fats { hint = fats[f].hint; }
+    let end = g.nclus + 2;
+    let mut c = max(hint, 2);
+    let mut seen: u32 = 0;
+    while seen < g.nclus {
+        if c >= end { c = 2; }
+        if fat_get(c) == 0 {
+            fat_set(c, 0x0fff_ffff);
+            if prev >= 2 { fat_set(prev, c); }
+            for f in fats {
+                fats[f].hint = c + 1;
+                if fats[f].freec > 0 && fats[f].freec != 0xffff_ffff { fats[f].freec -= 1; }
+            }
+            return c;
+        }
+        c += 1;
+        seen += 1;
+    }
+    0
+}
+
+fn fat_count_free() -> u32 {
+    let g = fat_geo();
+    let mut n: u32 = 0;
+    for c in 2..(g.nclus + 2) {
+        if fat_get(c) == 0 { n += 1; }
+    }
+    n
+}
+
+// ディスクから読んだクラスタ番号を検査する（範囲外は 0） / check a cluster number read from the disk (0 when out of range)
+fn clus_ok(c: u32) -> u32 {
+    let g = fat_geo();
+    if c >= 2 && c < g.nclus + 2 { c } else { 0 }
+}
+
+// 範囲外のクラスタは書けない番地（ディスクの外）になる / a bad cluster maps to an address outside the disk
+fn clus_lba(c: u32) -> u64 {
+    let g = fat_geo();
+    if c < 2 || c >= g.nclus + 2 { return 0xffff_ffff_ffff_ff00; }
+    g.data + ((c - 2) as u64) * (g.spc as u64)
+}
+
+fn clus_bytes() -> u64 { let g = fat_geo(); (g.spc as u64) * (g.ss as u64) }
+
+// クラスタ c の 4 KiB 片 p の番地と大きさ / the address and size of 4 KiB piece p of cluster c
+fn piece_lba(c: u32, p: u64) -> u64 { clus_lba(c).saturating_add(p * 4096 / (dss() as u64)) }
+fn piece_len() -> u64 { min(clus_bytes(), 4096) }
+fn pieces() -> u64 { (clus_bytes() + 4095) / 4096 }
+
+fn zero_cluster(c: u32) -> bool {
+    let z: [u8; 4096] = [0; 4096];
+    for p in 0..pieces() {
+        if !blk_write(piece_lba(c, p), &z, piece_len()) { return false; }
+    }
+    true
+}
+
+// 名前の照合（8.3 の 11 バイト） / match an 8.3 name (11 bytes)
+fn name_eq(b: &[u8; 4096], o: u64, n: &[u8; 11]) -> bool {
+    for k in 0..11 {
+        if b[o + k] != n[k] { return false; }
+    }
+    true
+}
+
+// ディレクトリ dir で名前 n の項目を探す。見つかれば最初のクラスタ（0 = なし） / find entry n in dir; its first cluster
+fn dir_find(dir: u32, n: &[u8; 11], want_dir: bool) -> u32 {
+    let mut c = dir;
+    let mut guard: u32 = 0;
+    while c >= 2 && c < 0x0fff_fff8 && guard < 4096 {
+        for p in 0..pieces() {
+            let mut b: [u8; 4096] = [0; 4096];
+            if !blk_read(piece_lba(c, p), &mut b) { return 0; }
+            let mut o: u64 = 0;
+            while o + 32 <= piece_len() {
+                if b[o] == 0 { return 0; }
+                let attr = b[o + 11];
+                if b[o] != 0xe5 && attr != 0x0f && (attr & 8) == 0 && name_eq(&b, o, n) {
+                    let isdir = (attr & 0x10) != 0;
+                    if isdir == want_dir { return clus_ok((le16(&b, o + 20) << 16) | le16(&b, o + 26)); }
+                }
+                o += 32;
+            }
+        }
+        c = fat_get(c);
+        guard += 1;
+    }
+    0
+}
+
+fn lower8(c: u8) -> u8 { if c >= 65 && c <= 90 { c + 32 } else { c } }
+
+// 長い名前（ASCII、大文字小文字を区別しない）か 8.3 の名前で探す（LFN は片の境もまたげる）
+// find by the long name (ASCII, case-insensitive) or by the 8.3 name (LFN runs may cross piece boundaries)
+fn dir_find_name(dir: u32, name: Str, want_dir: bool) -> u32 {
+    let nl = name.len() as u64;
+    let offs: [u64; 13] = [1, 3, 5, 7, 9, 14, 16, 18, 20, 22, 24, 28, 30];
+    let mut lfn: [u8; 260] = [0; 260];
+    let mut have = false;
+    let mut lsum: u8 = 0;
+    let mut c = dir;
+    let mut guard: u32 = 0;
+    while c >= 2 && c < 0x0fff_fff8 && guard < 4096 {
+        for p in 0..pieces() {
+            let mut b: [u8; 4096] = [0; 4096];
+            if !blk_read(piece_lba(c, p), &mut b) { return 0; }
+            let mut o: u64 = 0;
+            while o + 32 <= piece_len() {
+                if b[o] == 0 { return 0; }
+                let attr = b[o + 11];
+                if b[o] == 0xe5 {
+                    have = false;
+                } else if attr == 0x0f {
+                    let ord = (b[o] & 0x1f) as u64;
+                    if (b[o] & 0x40) != 0 {
+                        lfn = [0; 260];
+                        have = true;
+                        lsum = b[o + 13];
+                    }
+                    if ord >= 1 && ord <= 20 {
+                        for j in 0..13 {
+                            let ch = le16(&b, o + offs[j]);
+                            let at = (ord - 1) * 13 + j;
+                            if at < 260 { lfn[at] = if ch == 0 || ch == 0xffff { 0 } else if ch < 128 { ch as u8 } else { 63 }; }
+                        }
+                    }
+                } else {
+                    if (attr & 8) == 0 {
+                        let mut hit = false;
+                        let mut sum: u32 = 0;
+                        for k in 0..11 { sum = ((((sum & 1) << 7) | (sum >> 1)) + (b[o + k] as u32)) & 255; }
+                        if have && (sum as u8) == lsum {
+                            let mut len: u64 = 0;
+                            while len < 260 && lfn[len] != 0 { len += 1; }
+                            if len == nl {
+                                hit = true;
+                                for k in 0..nl {
+                                    if lower8(lfn[k]) != lower8(name.byte(k as usize)) { hit = false; }
+                                }
+                            }
+                        }
+                        if !hit {
+                            // 8.3 を「BASE.EXT」にして比べる / the 8.3 name as BASE.EXT
+                            let mut sn: [u8; 12] = [0; 12];
+                            let mut sl: u64 = 0;
+                            for k in 0..8 {
+                                if b[o + k] != 32 {
+                                    sn[sl] = b[o + k];
+                                    sl += 1;
+                                }
+                            }
+                            if b[o + 8] != 32 {
+                                sn[sl] = 46;
+                                sl += 1;
+                                for k in 8..11 {
+                                    if b[o + k] != 32 {
+                                        sn[sl] = b[o + k];
+                                        sl += 1;
+                                    }
+                                }
+                            }
+                            if sl == nl {
+                                hit = true;
+                                for k in 0..nl {
+                                    if lower8(sn[k]) != lower8(name.byte(k as usize)) { hit = false; }
+                                }
+                            }
+                        }
+                        if hit && ((attr & 0x10) != 0) == want_dir {
+                            return clus_ok((le16(&b, o + 20) << 16) | le16(&b, o + 26));
+                        }
+                    }
+                    have = false;
+                }
+                o += 32;
+            }
+        }
+        c = fat_get(c);
+        guard += 1;
+    }
+    0
+}
+
+// 項目を消し、そのクラスタの鎖を空きへ戻す（LFN も） / delete an entry (and its LFN entries) and free its chain
+fn dir_remove(dir: u32, n: &[u8; 11]) {
+    let mut c = dir;
+    let mut guard: u32 = 0;
+    while c >= 2 && c < 0x0fff_fff8 && guard < 4096 {
+        for p in 0..pieces() {
+            let lba = piece_lba(c, p);
+            let mut b: [u8; 4096] = [0; 4096];
+            if !blk_read(lba, &mut b) { return; }
+            let mut o: u64 = 0;
+            while o + 32 <= piece_len() {
+                if b[o] == 0 { return; }
+                if b[o] != 0xe5 && b[o + 11] != 0x0f && (b[o + 11] & 8) == 0 && name_eq(&b, o, n) {
+                    let mut chain = clus_ok((le16(&b, o + 20) << 16) | le16(&b, o + 26));
+                    b[o] = 0xe5;
+                    // 直前の LFN 項目（同じ片の中） / the LFN entries just before it (in this piece)
+                    let mut q = o;
+                    while q >= 32 && b[q - 32 + 11] == 0x0f && b[q - 32] != 0xe5 {
+                        b[q - 32] = 0xe5;
+                        q -= 32;
+                    }
+                    blk_write(lba, &b, piece_len());
+                    let mut g2: u32 = 0;
+                    while chain >= 2 && chain < 0x0fff_fff8 && g2 < 0x100000 {
+                        let next = fat_get(chain);
+                        fat_set(chain, 0);
+                        chain = next;
+                        g2 += 1;
+                    }
+                    return;
+                }
+                o += 32;
+            }
+        }
+        c = fat_get(c);
+        guard += 1;
+    }
+}
+
+// LFN の検査和 / the LFN checksum
+fn lfn_sum(n: &[u8; 11]) -> u8 {
+    let mut s: u32 = 0;
+    for k in 0..11 { s = ((((s & 1) << 7) | (s >> 1)) + (n[k] as u32)) & 255; }
+    s as u8
+}
+
+fn fat_now(date: &mut u32, time: &mut u32) {
+    let y = chrox_rtc(5);
+    *date = ((max(y, 1980) - 1980) << 9) | (chrox_rtc(4) << 5) | chrox_rtc(3);
+    *time = (chrox_rtc(2) << 11) | (chrox_rtc(1) << 5) | (chrox_rtc(0) / 2);
+}
+
+// dir に項目を足す（long が空でなければ LFN つき）。同じ片の中に続いた空きを探し、なければディレクトリを 1 クラスタ伸ばす
+// add an entry to dir (with LFN entries when long is not empty): consecutive free slots in one piece, else a new cluster
+fn dir_add(dir: u32, short: &[u8; 11], long: Str, attr: u8, first: u32, size: u32) -> bool {
+    let ll = long.len() as u64;
+    let nl = if ll == 0 { 0 } else { (ll + 12) / 13 };
+    let need = nl + 1;
+    let mut c = dir;
+    let mut last = dir;
+    let mut guard: u32 = 0;
+    while c >= 2 && c < 0x0fff_fff8 && guard < 4096 {
+        for p in 0..pieces() {
+            let lba = piece_lba(c, p);
+            let mut b: [u8; 4096] = [0; 4096];
+            if !blk_read(lba, &mut b) { return false; }
+            let mut run: u64 = 0;
+            let mut o: u64 = 0;
+            while o + 32 <= piece_len() {
+                let free = b[o] == 0 || b[o] == 0xe5;
+                if free { run += 1; } else { run = 0; }
+                if run == need {
+                    let at = o + 32 - need * 32;
+                    dir_fill(&mut b, at, short, long, nl, attr, first, size);
+                    return blk_write(lba, &b, piece_len());
+                }
+                o += 32;
+            }
+        }
+        last = c;
+        c = fat_get(c);
+        guard += 1;
+    }
+    // 伸ばす / grow the directory
+    let nc = fat_alloc(last);
+    if nc == 0 || !zero_cluster(nc) { return false; }
+    let mut b: [u8; 4096] = [0; 4096];
+    dir_fill(&mut b, 0, short, long, nl, attr, first, size);
+    blk_write(piece_lba(nc, 0), &b, piece_len())
+}
+
+fn dir_fill(b: &mut [u8; 4096], at: u64, short: &[u8; 11], long: Str, nl: u64, attr: u8, first: u32, size: u32) {
+    let sum = lfn_sum(short);
+    let ll = long.len() as u64;
+    // LFN 項目は最後の部分から / LFN entries, the last part first
+    for k in 0..nl {
+        let part = nl - k;
+        let o = at + k * 32;
+        for z in 0..32 { b[o + z] = 0; }
+        b[o] = (part as u8) | (if k == 0 { 0x40 } else { 0 });
+        b[o + 11] = 0x0f;
+        b[o + 13] = sum;
+        let offs: [u64; 13] = [1, 3, 5, 7, 9, 14, 16, 18, 20, 22, 24, 28, 30];
+        for j in 0..13 {
+            let ci = (part - 1) * 13 + j;
+            let v: u32 = if ci < ll { long.byte(ci as usize) as u32 } else if ci == ll { 0 } else { 0xffff };
+            put16(b, o + offs[j], v);
+        }
+    }
+    let o = at + nl * 32;
+    for z in 0..32 { b[o + z] = 0; }
+    for k in 0..11 { b[o + k] = short[k]; }
+    b[o + 11] = attr;
+    let mut date: u32 = 0;
+    let mut time: u32 = 0;
+    fat_now(&mut date, &mut time);
+    put16(b, o + 14, time);
+    put16(b, o + 16, date);
+    put16(b, o + 18, date);
+    put16(b, o + 20, first >> 16);
+    put16(b, o + 22, time);
+    put16(b, o + 24, date);
+    put16(b, o + 26, first & 0xffff);
+    put32(b, o + 28, size);
+}
+
+// ディレクトリを作る（あればそれを使う） / make a directory (or use the existing one)
+fn fat_mkdir(parent: u32, short: &[u8; 11], long: Str) -> u32 {
+    let have = dir_find(parent, short, true);
+    if have >= 2 { return have; }
+    let c = fat_alloc(0);
+    if c == 0 || !zero_cluster(c) { return 0; }
+    let mut b: [u8; 4096] = [0; 4096];
+    let dot: [u8; 11] = [46, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32];
+    let dotdot: [u8; 11] = [46, 46, 32, 32, 32, 32, 32, 32, 32, 32, 32];
+    let g = fat_geo();
+    dir_fill(&mut b, 0, &dot, "", 0, 0x10, c, 0);
+    dir_fill(&mut b, 32, &dotdot, "", 0, 0x10, if parent == g.root { 0 } else { parent }, 0);
+    if !blk_write(piece_lba(c, 0), &b, piece_len()) { return 0; }
+    if !dir_add(parent, short, long, 0x10, c, 0) { return 0; }
+    c
+}
+
+// 中身の取り出し / reading a payload
+fn src_len(src: u32) -> u64 {
+    if src == SRC_KERNEL { chrox_asset_len(KERNEL_BASE) } else if src == SRC_EFI { chrox_asset_len(EFI_BASE) }
+    else if src == SRC_FONT { chrox_asset_len(FONT_BASE) } else if src == SRC_DICT { chrox_asset_len(DICT_BASE) }
+    else if src == SRC_LIC { chrox_asset_len(LIC_BASE) }
+    else { let mut n: u64 = 0; for c in confs { n = confs[c].n as u64; } n }
+}
+
+fn src_fill(src: u32, off: u64, out: &mut [u8; 4096], n: u64) {
+    for k in 0..n {
+        let i = off + k;
+        out[k] = if src == SRC_KERNEL { if i < 0x400_0000 { asset_kernel[i] } else { 0 } }
+            else if src == SRC_EFI { if i < 0x40_0000 { asset_efi[i] } else { 0 } }
+            else if src == SRC_FONT { if i < 0x40_0000 { asset_font[i] } else { 0 } }
+            else if src == SRC_DICT { if i < 0x80_0000 { asset_dict[i] } else { 0 } }
+            else if src == SRC_LIC { if i < 0x10_0000 { asset_licenses[i] } else { 0 } }
+            else { 0 };
+    }
+    if src == SRC_CONF {
+        for c in confs {
+            for k in 0..n {
+                if off + k < 4096 { out[k] = confs[c].b[off + k]; }
+            }
+        }
+    }
+}
+
+// ファイルを書く（同名があれば先に消す） / write a file (an existing one of the same name is removed first)
+fn fat_write_file(dir: u32, short: &[u8; 11], long: Str, src: u32) -> bool {
+    dir_remove(dir, short);
+    let len = src_len(src);
+    let cb = clus_bytes();
+    let mut first: u32 = 0;
+    let mut prev: u32 = 0;
+    let mut off: u64 = 0;
+    while off < len {
+        let c = fat_alloc(prev);
+        if c == 0 { return false; }
+        if first == 0 { first = c; }
+        let mut p: u64 = 0;
+        while p * 4096 < cb {
+            let n = min(min(4096, cb - p * 4096), len.saturating_sub(off + p * 4096));
+            let mut b: [u8; 4096] = [0; 4096];
+            if n > 0 { src_fill(src, off + p * 4096, &mut b, n); }
+            if !blk_write(piece_lba(c, p), &b, min(4096, cb - p * 4096)) { return false; }
+            p += 1;
+        }
+        prev = c;
+        off += cb;
+    }
+    fat_flush();
+    dir_add(dir, short, long, 0x20, first, len as u32)
+}
+
+// FSInfo の空き数を書き直す / rewrite the free count of FSInfo
+fn fat_fsinfo_update() {
+    fat_flush();
+    let g = fat_geo();
+    let mut freec: u32 = 0xffff_ffff;
+    let mut hint: u32 = 0xffff_ffff;
+    for f in fats {
+        freec = fats[f].freec;
+        hint = fats[f].hint;
+    }
+    if g.fsinfo == 0 || g.fsinfo >= g.rsvd { return; }
+    let lba = fat_base() + (g.fsinfo as u64);
+    let mut b: [u8; 4096] = [0; 4096];
+    if !blk_read(lba, &mut b) { return; }
+    if le32(&b, 0) != 0x4161_5252 || le32(&b, 484) != 0x6141_7272 { return; }
+    put32(&mut b, 488, freec);
+    put32(&mut b, 492, hint);
+    blk_write(lba, &b, g.ss as u64);
+}
+
+// 新しい FAT32 を作る（クラスタ 4 KiB、足りなければセクタ 1 つ） / format a new FAT32 (4 KiB clusters, else one sector)
+fn fat_format(base: u64, sectors: u64, label: &[u8; 11]) -> bool {
+    fat_flush();
+    let ss = dss() as u64;
+    let rsvd: u64 = 32;
+    let mut spc: u64 = if ss >= 4096 { 1 } else { 4096 / ss };
+    let mut fatsz: u64 = 0;
+    let mut nclus: u64 = 0;
+    for _try in 0..2 {
+        fatsz = 1;
+        for _it in 0..4 {
+            let data = sectors - rsvd - 2 * fatsz;
+            nclus = data / spc;
+            fatsz = ((nclus + 2) * 4 + ss - 1) / ss;
+        }
+        if nclus >= 65525 + 16 { break; }
+        spc = 1;
+    }
+    if nclus < 65525 + 16 || nclus > 0x0fff_fff0 { return false; }
+    let mut b: [u8; 4096] = [0; 4096];
+    b[0] = 0xeb;
+    b[1] = 0x58;
+    b[2] = 0x90;
+    let oem: [u8; 8] = [77, 83, 87, 73, 78, 52, 46, 49];
+    for k in 0..8 { b[3 + k] = oem[k]; }
+    put16(&mut b, 11, ss as u32);
+    b[13] = spc as u8;
+    put16(&mut b, 14, rsvd as u32);
+    b[16] = 2;
+    b[21] = 0xf8;
+    put16(&mut b, 24, 63);
+    put16(&mut b, 26, 255);
+    put32(&mut b, 28, (base & 0xffff_ffff) as u32);
+    put32(&mut b, 32, sectors as u32);
+    put32(&mut b, 36, fatsz as u32);
+    put32(&mut b, 44, 2);
+    put16(&mut b, 48, 1);
+    put16(&mut b, 50, 6);
+    b[64] = 0x80;
+    b[66] = 0x29;
+    put32(&mut b, 67, (chrox_random64() & 0xffff_ffff) as u32);
+    for k in 0..11 { b[71 + k] = label[k]; }
+    let fs: [u8; 8] = [70, 65, 84, 51, 50, 32, 32, 32];
+    for k in 0..8 { b[82 + k] = fs[k]; }
+    b[510] = 0x55;
+    b[511] = 0xaa;
+    // 予約領域・FAT・ルートを消す / clear the reserved area, the FATs and the root cluster
+    if !blk_zero(base, rsvd + 2 * fatsz + spc) { return false; }
+    if !blk_write(base, &b, ss) || !blk_write(base + 6, &b, ss) { return false; }
+    let mut fi: [u8; 4096] = [0; 4096];
+    put32(&mut fi, 0, 0x4161_5252);
+    put32(&mut fi, 484, 0x6141_7272);
+    put32(&mut fi, 488, (nclus - 1) as u32);
+    put32(&mut fi, 492, 3);
+    put32(&mut fi, 508, 0xaa55_0000);
+    if !blk_write(base + 1, &fi, ss) || !blk_write(base + 7, &fi, ss) { return false; }
+    let mut fat0: [u8; 4096] = [0; 4096];
+    put32(&mut fat0, 0, 0x0fff_fff8);
+    put32(&mut fat0, 4, 0x0fff_ffff);
+    put32(&mut fat0, 8, 0x0fff_ffff);
+    for c in 0..2 {
+        if !blk_write(base + rsvd + (c as u64) * fatsz, &fat0, ss) { return false; }
+    }
+    if !fat_mount(base, sectors) { return false; }
+    for f in fats { fats[f].freec = (nclus - 1) as u32; }
+    // ボリュームラベルの項目 / the volume label entry
+    let g = fat_geo();
+    let mut r: [u8; 4096] = [0; 4096];
+    dir_fill(&mut r, 0, label, "", 0, 0x08, 0, 0);
+    blk_write(piece_lba(g.root, 0), &r, piece_len())
+}
+
+// ───── 記録 / the log ─────
+fn isay(t: Option<Id<terms>>, x: &Txt) {
+    if let Some(tt) = t { term_line(tt, x); }
+    klog_txt(x);
+    for l in ilogs {
+        if ilogs[l].n >= 12 {
+            // 1 行ずらす / scroll one line
+            for k in 0..11 {
+                for j in 0..200 { ilogs[l].b[k * 200 + j] = ilogs[l].b[(k + 1) * 200 + j]; }
+                ilogs[l].len[k] = ilogs[l].len[k + 1];
+            }
+            ilogs[l].n = 11;
+        }
+        let row = ilogs[l].n as usize;
+        let n = min(x.n, 199) as usize;
+        for j in 0..n { ilogs[l].b[row * 200 + j] = x.b[j]; }
+        ilogs[l].len[row] = n as u8;
+        ilogs[l].n += 1;
+    }
+    dirty_app(APP_INSTALL);
+}
+
+fn isays(t: Option<Id<terms>>, s: Str) {
+    let mut x = tnew();
+    tput(&mut x, s);
+    isay(t, &x);
+}
+
+fn tmib(x: &mut Txt, sectors: u64) {
+    let ss = dss() as u64;
+    tnum(x, sectors * ss / 1048576);
+    tput(x, " MiB");
+}
+
+// ───── 計画 / the plan ─────
+struct Plan { ok: bool, why: u32, esp: u32, esp_first: u64, esp_last: u64, esp_ulo: u64, esp_uhi: u64,
+              sys_lo: u64, sys_hi: u64, dat_lo: u64, dat_hi: u64 }
+
+const MIN_SYS_MIB: u64 = 300;
+const MIN_DATA_MIB: u64 = 64;
+
+// デュアルブートの計画（why: 1 = ディスクなし、2 = GPT なし、3 = ESP なし、4 = 空きが足りない、5 = 予備 GPT が壊れている、
+// 6 = GPT の空き項目なし） / the dual-boot plan (why: 1 no disk, 2 no GPT, 3 no ESP, 4 not enough space, 5 bad backup
+// GPT, 6 no free GPT entry)
+fn plan_dual() -> Plan {
+    let mut p = Plan { ok: false, why: 0, esp: 0xffff_ffff, esp_first: 0, esp_last: 0, esp_ulo: 0, esp_uhi: 0,
+                       sys_lo: 0, sys_hi: 0, dat_lo: 0, dat_hi: 0 };
+    if !disk_ok() { p.why = 1; return p; }
+    let mut gpt = false;
+    let mut nents: u32 = 0;
+    let mut nparts: u32 = 0;
+    for d in disks {
+        gpt = disks[d].gpt;
+        nents = disks[d].nents;
+        nparts = disks[d].nparts;
+    }
+    if !gpt { p.why = 2; return p; }
+    for q in gparts {
+        if gparts[q].tlo == T_ESP_LO && gparts[q].thi == T_ESP_HI && p.esp == 0xffff_ffff {
+            p.esp = gparts[q].idx;
+            p.esp_first = gparts[q].first;
+            p.esp_last = gparts[q].last;
+            p.esp_ulo = gparts[q].ulo;
+            p.esp_uhi = gparts[q].uhi;
+        }
+    }
+    if p.esp == 0xffff_ffff { p.why = 3; return p; }
+    if nents < nparts + 2 { p.why = 6; return p; }
+    let g = largest_gap();
+    let ss = dss() as u64;
+    let mib = 1048576 / ss;
+    if g.hi < g.lo || g.hi - g.lo + 1 < (MIN_SYS_MIB + MIN_DATA_MIB) * mib { p.why = 4; return p; }
+    let free = g.hi - g.lo + 1;
+    // システム: 空きの 1/4（300 MiB〜1 GiB）、残りはすべてデータ / system: a quarter of the gap (300 MiB to 1 GiB), the rest is data
+    let mut sys = free / 4 / mib * mib;
+    if sys < MIN_SYS_MIB * mib { sys = MIN_SYS_MIB * mib; }
+    if sys > 1024 * mib { sys = 1024 * mib; }
+    p.sys_lo = g.lo;
+    p.sys_hi = g.lo + sys - 1;
+    p.dat_lo = g.lo + sys;
+    p.dat_hi = g.hi;
+    if !gpt_backup_ok() { p.why = 5; return p; }
+    p.ok = true;
+    p
+}
+
+// ディスク全体の計画 / the whole-disk plan
+fn plan_clean() -> Plan {
+    let mut p = Plan { ok: false, why: 0, esp: 0, esp_first: 0, esp_last: 0, esp_ulo: 0, esp_uhi: 0,
+                       sys_lo: 0, sys_hi: 0, dat_lo: 0, dat_hi: 0 };
+    if !disk_ok() { p.why = 1; return p; }
+    let ss = dss() as u64;
+    let mib = 1048576 / ss;
+    let nsze = dnsze();
+    let esec = 16384 / ss;
+    let last = nsze - 2 - esec;
+    let esp_mib: u64 = if ss >= 4096 { 260 } else { 128 };
+    p.esp_first = mib;
+    p.esp_last = mib + esp_mib * mib - 1;
+    p.sys_lo = p.esp_last + 1;
+    let room = if last > p.sys_lo { last - p.sys_lo } else { 0 };
+    if room < (MIN_SYS_MIB + MIN_DATA_MIB) * mib { p.why = 4; return p; }
+    let mut sys = room / 4 / mib * mib;
+    if sys < MIN_SYS_MIB * mib { sys = MIN_SYS_MIB * mib; }
+    if sys > 1024 * mib { sys = 1024 * mib; }
+    p.sys_hi = p.sys_lo + sys - 1;
+    p.dat_lo = p.sys_hi + 1;
+    p.dat_hi = last / mib * mib - 1;
+    p.ok = true;
+    p
+}
+
+fn plan_why(w: u32) -> Str {
+    if w == 1 { "no NVMe disk (Chrox 1.0 installs to NVMe; AHCI / SATA is not supported yet)" }
+    else if w == 2 { "the disk has no valid GPT (use the whole-disk mode, or repair the GPT first)" }
+    else if w == 3 { "no EFI system partition (Chrox boots with UEFI; use the whole-disk mode for a BIOS-only disk)" }
+    else if w == 4 { "not enough unallocated space: 364 MiB or more is needed (in Windows: Disk Management, Shrink Volume)" }
+    else if w == 5 { "the backup GPT at the end of the disk is damaged: nothing is written" }
+    else if w == 6 { "no free entry left in the GPT" }
+    else { "ok" }
+}
+
+fn plan_show(t: Option<Id<terms>>) {
+    let p1 = plan_dual();
+    let p2 = plan_clean();
+    let mut a = tnew();
+    tput(&mut a, "mode 1, dual boot (keeps everything): ");
+    if p1.ok {
+        tput(&mut a, "Chrox system ");
+        tmib(&mut a, p1.sys_hi - p1.sys_lo + 1);
+        tput(&mut a, " + data ");
+        tmib(&mut a, p1.dat_hi - p1.dat_lo + 1);
+        tput(&mut a, " in unallocated space at sector ");
+        tnum(&mut a, p1.sys_lo);
+        tput(&mut a, "; Limine added to the ESP as \\EFI\\chrox");
+    } else {
+        tput(&mut a, plan_why(p1.why));
+    }
+    isay(t, &a);
+    let mut b = tnew();
+    tput(&mut b, "mode 2, whole disk (ERASES the disk): ");
+    if p2.ok {
+        tput(&mut b, "new GPT: ESP ");
+        tmib(&mut b, p2.esp_last - p2.esp_first + 1);
+        tput(&mut b, ", Chrox system ");
+        tmib(&mut b, p2.sys_hi - p2.sys_lo + 1);
+        tput(&mut b, ", data ");
+        tmib(&mut b, p2.dat_hi - p2.dat_lo + 1);
+    } else {
+        tput(&mut b, plan_why(p2.why));
+    }
+    isay(t, &b);
+}
+
+// ───── limine.conf ─────
+fn cput(s: Str) {
+    for c in confs {
+        for i in 0..s.len() {
+            let n = confs[c].n as usize;
+            if n < 4095 {
+                confs[c].b[n] = s.byte(i);
+                confs[c].n += 1;
+            }
+        }
+    }
+}
+
+fn chex(v: u64, digits: u32) {
+    let hexd: Str = "0123456789abcdef";
+    for c in confs {
+        let mut k = digits;
+        while k > 0 {
+            k -= 1;
+            let n = confs[c].n as usize;
+            if n < 4095 {
+                confs[c].b[n] = hexd.byte(((v >> (4 * k)) & 15) as usize);
+                confs[c].n += 1;
+            }
+        }
+    }
+}
+
+// GPT の GUID（ディスク上のバイト順）を文字の形で / a GPT GUID (on-disk byte order) in text form
+fn cguid(lo: u64, hi: u64) {
+    chex(lo & 0xffff_ffff, 8);
+    cput("-");
+    chex((lo >> 32) & 0xffff, 4);
+    cput("-");
+    chex((lo >> 48) & 0xffff, 4);
+    cput("-");
+    // 後半の 8 バイトはそのままの順 / the last 8 bytes in their stored order
+    chex(hi & 255, 2);
+    chex((hi >> 8) & 255, 2);
+    cput("-");
+    for k in 2..8 { chex((hi >> (8 * k)) & 255, 2); }
+}
+
+// ESP の \EFI の下に、ほかの OS のローダーがあればメニューに足す / add menu entries for loaders found under \EFI
+fn conf_others(efi_dir: u32) {
+    let msd = dir_find_name(efi_dir, "Microsoft", true);
+    if msd >= 2 {
+        let bd = dir_find_name(msd, "Boot", true);
+        if bd >= 2 && dir_find_name(bd, "bootmgfw.efi", false) >= 2 {
+            cput("\n/Windows Boot Manager\n    comment: Windows (unchanged)\n    protocol: efi\n    path: boot():/EFI/Microsoft/Boot/bootmgfw.efi\n");
+        }
+    }
+    for k in 0..5 {
+        let nm: Str = if k == 0 { "ubuntu" } else if k == 1 { "debian" } else if k == 2 { "fedora" } else if k == 3 { "opensuse" } else { "arch" };
+        let d = dir_find_name(efi_dir, nm, true);
+        if d >= 2 {
+            let shim = dir_find_name(d, "shimx64.efi", false) >= 2;
+            let grub = dir_find_name(d, "grubx64.efi", false) >= 2;
+            if shim || grub {
+                cput("\n/Linux (");
+                cput(nm);
+                cput(")\n    protocol: efi\n    path: boot():/EFI/");
+                cput(nm);
+                cput(if shim { "/shimx64.efi\n" } else { "/grubx64.efi\n" });
+            }
+        }
+    }
+}
+
+fn conf_build(sys_lo: u64, sys_hi: u64) {
+    for c in confs {
+        confs[c].n = 0;
+        confs[c].b = [0; 4096];
+    }
+    cput("# Chrox 1.0 boot menu (Limine), written by the Chrox installer\ntimeout: 5\ninterface_branding: Chrox 1.0\ninterface_branding_colour: 6\n\n/Chrox 1.0\n    comment: Chrox 1.0 (installed)\n    protocol: multiboot2\n    path: guid(");
+    cguid(sys_lo, sys_hi);
+    cput("):/boot/chrox.elf\n    cmdline: chrox.profile=");
+    cput(if chrox_flag(1) != 0 { "personal" } else { "oss-public" });
+    cput("\n    resolution: 1280x800x32\n");
+    let names: [u32; 5] = [0, 1, 2, 3, 4];
+    for k in 0..5 {
+        cput("    module_path: guid(");
+        cguid(sys_lo, sys_hi);
+        cput(if names[k] == 0 { "):/assets/font.chxf\n    module_string: font\n" }
+             else if names[k] == 1 { "):/assets/skk-starter.txt\n    module_string: dict\n" }
+             else if names[k] == 2 { "):/boot/chrox.elf\n    module_string: kernel\n" }
+             else if names[k] == 3 { "):/boot/BOOTX64.EFI\n    module_string: efi\n" }
+             else { "):/LICENSES.TXT\n    module_string: licenses\n" });
+    }
+}
+
+// ───── 書き込み / installation ─────
+fn rand_guid(lo: &mut u64, hi: &mut u64) {
+    let a = chrox_random64();
+    let b = chrox_random64();
+    // 版 4、RFC 4122 の変種 / version 4, RFC 4122 variant
+    *lo = (a & 0x0fff_ffff_ffff_ffff) | 0x4000_0000_0000_0000;
+    *hi = (b & 0xffff_ffff_ffff_ff3f) | 0x80;
+}
+
+// GPT の項目 i を書く（gbufs.e の上） / fill GPT entry i (in gbufs.e)
+fn ent_set(i: u32, tlo: u64, thi: u64, ulo: u64, uhi: u64, first: u64, last: u64, name: Str) {
+    let mut esz: u32 = 128;
+    for d in disks { esz = disks[d].esz; }
+    let o = (i as u64) * (esz as u64);
+    for g in gbufs {
+        for k in 0..(esz as u64) {
+            if o + k < 16384 { gbufs[g].e[o + k] = 0; }
+        }
+        put64(&mut gbufs[g].e, o, tlo);
+        put64(&mut gbufs[g].e, o + 8, thi);
+        put64(&mut gbufs[g].e, o + 16, ulo);
+        put64(&mut gbufs[g].e, o + 24, uhi);
+        put64(&mut gbufs[g].e, o + 32, first);
+        put64(&mut gbufs[g].e, o + 40, last);
+        for k in 0..min(name.len() as u64, 36) { put16(&mut gbufs[g].e, o + 56 + k * 2, name.byte(k as usize) as u32); }
+    }
+}
+
+fn ent_free(i: u32) -> bool {
+    let mut esz: u32 = 128;
+    for d in disks { esz = disks[d].esz; }
+    let o = (i as u64) * (esz as u64);
+    let mut z = true;
+    for g in gbufs {
+        if le64(&gbufs[g].e, o) != 0 || le64(&gbufs[g].e, o + 8) != 0 { z = false; }
+    }
+    z
+}
+
+// システムとデータのパーティションの中身 / the contents of the system and data partitions
+fn fill_system(t: Option<Id<terms>>, lo: u64, hi: u64) -> bool {
+    let label: [u8; 11] = [67, 72, 82, 79, 88, 32, 32, 32, 32, 32, 32];
+    if !fat_format(lo, hi - lo + 1, &label) { isays(t, "install: formatting the system partition failed"); return false; }
+    let g = fat_geo();
+    let bootn: [u8; 11] = [66, 79, 79, 84, 32, 32, 32, 32, 32, 32, 32];
+    let assn: [u8; 11] = [65, 83, 83, 69, 84, 83, 32, 32, 32, 32, 32];
+    let bd = fat_mkdir(g.root, &bootn, "boot");
+    let ad = fat_mkdir(g.root, &assn, "assets");
+    if bd < 2 || ad < 2 { isays(t, "install: directories on the system partition failed"); return false; }
+    let kn: [u8; 11] = [67, 72, 82, 79, 88, 32, 32, 32, 69, 76, 70];
+    let en: [u8; 11] = [66, 79, 79, 84, 88, 54, 52, 32, 69, 70, 73];
+    let fnm: [u8; 11] = [70, 79, 78, 84, 32, 32, 32, 32, 67, 72, 88];
+    let dn: [u8; 11] = [83, 75, 75, 45, 83, 84, 126, 49, 84, 88, 84];
+    let ok = fat_write_file(bd, &kn, "chrox.elf", SRC_KERNEL) && fat_write_file(bd, &en, "", SRC_EFI)
+        && fat_write_file(ad, &fnm, "font.chxf", SRC_FONT) && fat_write_file(ad, &dn, "skk-starter.txt", SRC_DICT)
+        && write_licenses(g.root);
+    fat_fsinfo_update();
+    if !ok { isays(t, "install: writing the system files failed"); return false; }
+    true
+}
+
+// LICENSES.TXT（8.3 のまま）を書く / write LICENSES.TXT (a plain 8.3 name)
+fn write_licenses(dir: u32) -> bool {
+    let n: [u8; 11] = [76, 73, 67, 69, 78, 83, 69, 83, 84, 88, 84];
+    fat_write_file(dir, &n, "", SRC_LIC)
+}
+
+fn fill_data(lo: u64) -> bool {
+    // データ領域の見出し（Chrox 1.0 は RAM のファイルの保存先として予約するだけ）
+    // the data area header (Chrox 1.0 only reserves it for saving the RAM files)
+    let mut b: [u8; 4096] = [0; 4096];
+    let magic: [u8; 16] = [67, 72, 82, 79, 88, 68, 65, 84, 65, 32, 118, 49, 0, 0, 0, 0];
+    for k in 0..16 { b[k] = magic[k]; }
+    blk_zero(lo, 1048576 / (dss() as u64)) && blk_write(lo, &b, 4096)
+}
+
+fn efi_path_set(s: Str) {
+    chrox_efi_path_reset();
+    for i in 0..s.len() { chrox_efi_path_byte(s.byte(i) as u32); }
+}
+
+// 起動項目の登録（UEFI で起動したときだけ） / register the boot entry (only when booted with UEFI)
+fn add_boot_entry(t: Option<Id<terms>>, part: u32, first: u64, last: u64, ulo: u64, uhi: u64, path: Str) {
+    if chrox_cpu_feature(13) == 0 {
+        isays(t, "install: booted with a legacy BIOS, so no UEFI boot entry was added (choose the disk in the firmware boot menu)");
+        return;
+    }
+    efi_path_set(path);
+    let r = chrox_efi_boot_add(part + 1, first, last - first + 1, ulo, uhi);
+    let mut x = tnew();
+    if (r & 0xffff) == 0 {
+        tput(&mut x, "install: UEFI boot entry Boot");
+        thex(&mut x, (r >> 16) & 0xffff, 4);
+        tput(&mut x, " \"Chrox 1.0\" added and put first in BootOrder (the other entries are unchanged)");
+    } else if (r & 0xffff) == 1 {
+        tput(&mut x, "install: the firmware runtime services are not reachable: add the entry in the firmware setup");
+    } else {
+        tput(&mut x, "install: the firmware refused the boot entry: add it in the firmware setup");
+    }
+    isay(t, &x);
+}
+
+fn inst_dual(t: Option<Id<terms>>) -> bool {
+    let p = plan_dual();
+    if !p.ok {
+        isays(t, plan_why(p.why));
+        return false;
+    }
+    // 1. ESP の FAT32 を確かめる（書く前に） / check the FAT32 of the ESP before writing anything
+    if !fat_mount(p.esp_first, p.esp_last - p.esp_first + 1) {
+        isays(t, "install: the ESP is not a FAT32 file system Chrox can write (FAT12 / FAT16 are not supported)");
+        return false;
+    }
+    let need = (src_len(SRC_EFI) + 8192) / clus_bytes() + 4;
+    let freec = fat_count_free();
+    for f in fats { fats[f].freec = freec; }
+    if (freec as u64) < need {
+        isays(t, "install: the ESP is full");
+        return false;
+    }
+    let efin: [u8; 11] = [69, 70, 73, 32, 32, 32, 32, 32, 32, 32, 32];
+    let g0 = fat_geo();
+    let efi_dir = dir_find(g0.root, &efin, true);
+    if efi_dir < 2 {
+        isays(t, "install: the ESP has no \\EFI directory");
+        return false;
+    }
+    // 2. GPT に 2 つ足す（空き項目だけ） / two entries in free GPT slots only
+    let mut nents: u32 = 0;
+    for d in disks { nents = disks[d].nents; }
+    let mut s1: u32 = 0xffff_ffff;
+    let mut s2: u32 = 0xffff_ffff;
+    for i in 0..nents {
+        if ent_free(i) {
+            if s1 == 0xffff_ffff { s1 = i; } else if s2 == 0xffff_ffff { s2 = i; }
+        }
+    }
+    if s2 == 0xffff_ffff { isays(t, plan_why(6)); return false; }
+    let mut sys_lo: u64 = 0;
+    let mut sys_hi: u64 = 0;
+    let mut dat_lo: u64 = 0;
+    let mut dat_hi: u64 = 0;
+    rand_guid(&mut sys_lo, &mut sys_hi);
+    rand_guid(&mut dat_lo, &mut dat_hi);
+    ent_set(s1, T_CHROX_LO, T_CHROX_HI, sys_lo, sys_hi, p.sys_lo, p.sys_hi, "Chrox system");
+    ent_set(s2, T_CDATA_LO, T_CDATA_HI, dat_lo, dat_hi, p.dat_lo, p.dat_hi, "Chrox data");
+    // 既存の項目が 1 バイトも変わっていないこと / no byte of the existing entries may change
+    let mut esz: u32 = 128;
+    for d in disks { esz = disks[d].esz; }
+    let mut same = true;
+    for g in gbufs {
+        for i in 0..nents {
+            if i != s1 && i != s2 {
+                let o = (i as u64) * (esz as u64);
+                for k in 0..(esz as u64) {
+                    if gbufs[g].e[o + k] != gbufs[g].orig[o + k] { same = false; }
+                }
+            }
+        }
+    }
+    if !same { isays(t, "install: internal check failed (an existing entry would change): nothing written"); return false; }
+    // ここから先の書き込みは: GPT（主・予備）、ESP、新しい 2 つのパーティションだけ
+    // from here on, writes may go only to the GPT (primary, backup), the ESP and the two new partitions
+    let mut dfirst: u64 = 0;
+    let mut dlast: u64 = 0;
+    for d in disks {
+        dfirst = disks[d].first;
+        dlast = disks[d].last;
+    }
+    fence_on(true);
+    fence_allow(1, dfirst - 1);
+    fence_allow(dlast + 1, dnsze() - 1);
+    fence_allow(p.esp_first, p.esp_last);
+    fence_allow(p.sys_lo, p.sys_hi);
+    fence_allow(p.dat_lo, p.dat_hi);
+    let r = inst_dual_write(t, &p, s1, s2);
+    let hits = fence_hits();
+    fence_on(false);
+    if hits > 0 {
+        let mut x = tnew();
+        tput(&mut x, "install: STOPPED: ");
+        tnum(&mut x, hits as u64);
+        tput(&mut x, " write(s) outside the allowed areas were refused (nothing outside the GPT, the ESP and the new partitions was written)");
+        isay(t, &x);
+        return false;
+    }
+    r
+}
+
+fn inst_dual_write(t: Option<Id<terms>>, p: &Plan, s1: u32, s2: u32) -> bool {
+    let efin: [u8; 11] = [69, 70, 73, 32, 32, 32, 32, 32, 32, 32, 32];
+    let mut sys_lo: u64 = 0;
+    let mut sys_hi: u64 = 0;
+    let mut dat_lo: u64 = 0;
+    let mut dat_hi: u64 = 0;
+    for g in gbufs {
+        let mut esz: u64 = 128;
+        for d in disks { esz = disks[d].esz as u64; }
+        sys_lo = le64(&gbufs[g].e, (s1 as u64) * esz + 16);
+        sys_hi = le64(&gbufs[g].e, (s1 as u64) * esz + 24);
+        dat_lo = le64(&gbufs[g].e, (s2 as u64) * esz + 16);
+        dat_hi = le64(&gbufs[g].e, (s2 as u64) * esz + 24);
+    }
+    if dat_lo == 0 && dat_hi == 0 { }
+    isays(t, "install: writing the GPT (primary and backup) ...");
+    if !gpt_write(0, 0, false) { isays(t, "install: writing the GPT failed"); return false; }
+    // 3. 新しいパーティションの中身 / the new partitions
+    isays(t, "install: formatting the Chrox system partition (FAT32) and copying the files ...");
+    if !fill_system(t, p.sys_lo, p.sys_hi) { return false; }
+    if !fill_data(p.dat_lo) { isays(t, "install: preparing the data partition failed"); return false; }
+    // 4. ESP: \EFI\chrox に Limine と設定 / the ESP: Limine and its configuration in \EFI\chrox
+    if !fat_mount(p.esp_first, p.esp_last - p.esp_first + 1) { isays(t, "install: the ESP could not be opened again"); return false; }
+    let freec2 = fat_count_free();
+    for f in fats { fats[f].freec = freec2; }
+    let g1 = fat_geo();
+    let efi2 = dir_find(g1.root, &efin, true);
+    if efi2 < 2 { isays(t, "install: \\EFI vanished from the ESP"); return false; }
+    let chn: [u8; 11] = [67, 72, 82, 79, 88, 32, 32, 32, 32, 32, 32];
+    let cd = fat_mkdir(efi2, &chn, "chrox");
+    if cd < 2 { isays(t, "install: creating \\EFI\\chrox failed"); return false; }
+    conf_build(sys_lo, sys_hi);
+    conf_others(efi2);
+    let en: [u8; 11] = [66, 79, 79, 84, 88, 54, 52, 32, 69, 70, 73];
+    let ln: [u8; 11] = [76, 73, 77, 73, 78, 69, 126, 49, 67, 79, 78];
+    if !fat_write_file(cd, &en, "", SRC_EFI) || !fat_write_file(cd, &ln, "limine.conf", SRC_CONF) || !write_licenses(cd) {
+        isays(t, "install: writing \\EFI\\chrox failed");
+        return false;
+    }
+    fat_fsinfo_update();
+    nv_flush();
+    // 5. 書いた GPT を読み直して確かめる / read the written GPT back and check it
+    if !gpt_read() || !gpt_backup_ok() { isays(t, "install: the GPT did not read back correctly"); return false; }
+    let mut x = tnew();
+    tput(&mut x, "install: done. Chrox system ");
+    tmib(&mut x, p.sys_hi - p.sys_lo + 1);
+    tput(&mut x, " + data ");
+    tmib(&mut x, p.dat_hi - p.dat_lo + 1);
+    tput(&mut x, " created; \\EFI\\chrox\\BOOTX64.EFI added to the ESP");
+    isay(t, &x);
+    add_boot_entry(t, p.esp, p.esp_first, p.esp_last, p.esp_ulo, p.esp_uhi, "\\EFI\\chrox\\BOOTX64.EFI");
+    true
+}
+
+fn inst_clean(t: Option<Id<terms>>) -> bool {
+    let p = plan_clean();
+    if !p.ok {
+        isays(t, plan_why(p.why));
+        return false;
+    }
+    let ss = dss() as u64;
+    let nsze = dnsze();
+    let esec = 16384 / ss;
+    isays(t, "install: writing a protective MBR and a new GPT ...");
+    // 保護 MBR / the protective MBR
+    let mut m: [u8; 4096] = [0; 4096];
+    m[446 + 1] = 0;
+    m[446 + 2] = 2;
+    m[446 + 4] = 0xee;
+    m[446 + 5] = 0xff;
+    m[446 + 6] = 0xff;
+    m[446 + 7] = 0xff;
+    put32(&mut m, 446 + 8, 1);
+    put32(&mut m, 446 + 12, min(nsze - 1, 0xffff_ffff) as u32);
+    m[510] = 0x55;
+    m[511] = 0xaa;
+    if !blk_write(0, &m, ss) { isays(t, "install: writing the MBR failed"); return false; }
+    for d in disks {
+        disks[d].first = 2 + esec;
+        disks[d].last = nsze - 2 - esec;
+        disks[d].ents_lba = 2;
+        disks[d].nents = 128;
+        disks[d].esz = 128;
+        disks[d].alt = nsze - 1;
+    }
+    for g in gbufs { gbufs[g].e = [0; 16384]; }
+    let mut elo: u64 = 0;
+    let mut ehi: u64 = 0;
+    let mut slo: u64 = 0;
+    let mut shi: u64 = 0;
+    let mut dlo: u64 = 0;
+    let mut dhi: u64 = 0;
+    let mut glo: u64 = 0;
+    let mut ghi: u64 = 0;
+    rand_guid(&mut elo, &mut ehi);
+    rand_guid(&mut slo, &mut shi);
+    rand_guid(&mut dlo, &mut dhi);
+    rand_guid(&mut glo, &mut ghi);
+    ent_set(0, T_ESP_LO, T_ESP_HI, elo, ehi, p.esp_first, p.esp_last, "EFI system partition");
+    ent_set(1, T_CHROX_LO, T_CHROX_HI, slo, shi, p.sys_lo, p.sys_hi, "Chrox system");
+    ent_set(2, T_CDATA_LO, T_CDATA_HI, dlo, dhi, p.dat_lo, p.dat_hi, "Chrox data");
+    if !gpt_write(glo, ghi, true) { isays(t, "install: writing the GPT failed"); return false; }
+    isays(t, "install: formatting the ESP and the Chrox system partition (FAT32) ...");
+    let el: [u8; 11] = [69, 70, 73, 32, 32, 32, 32, 32, 32, 32, 32];
+    if !fat_format(p.esp_first, p.esp_last - p.esp_first + 1, &el) { isays(t, "install: formatting the ESP failed"); return false; }
+    let g = fat_geo();
+    let efin: [u8; 11] = [69, 70, 73, 32, 32, 32, 32, 32, 32, 32, 32];
+    let bootn: [u8; 11] = [66, 79, 79, 84, 32, 32, 32, 32, 32, 32, 32];
+    let ed = fat_mkdir(g.root, &efin, "");
+    let bd = if ed >= 2 { fat_mkdir(ed, &bootn, "") } else { 0 };
+    if bd < 2 { isays(t, "install: directories on the ESP failed"); return false; }
+    conf_build(slo, shi);
+    let en: [u8; 11] = [66, 79, 79, 84, 88, 54, 52, 32, 69, 70, 73];
+    let ln: [u8; 11] = [76, 73, 77, 73, 78, 69, 126, 49, 67, 79, 78];
+    if !fat_write_file(bd, &en, "", SRC_EFI) || !fat_write_file(bd, &ln, "limine.conf", SRC_CONF) || !write_licenses(bd) {
+        isays(t, "install: writing \\EFI\\BOOT failed");
+        return false;
+    }
+    fat_fsinfo_update();
+    if !fill_system(t, p.sys_lo, p.sys_hi) { return false; }
+    if !fill_data(p.dat_lo) { isays(t, "install: preparing the data partition failed"); return false; }
+    nv_flush();
+    if !gpt_read() || !gpt_backup_ok() { isays(t, "install: the GPT did not read back correctly"); return false; }
+    let mut x = tnew();
+    tput(&mut x, "install: done. ESP ");
+    tmib(&mut x, p.esp_last - p.esp_first + 1);
+    tput(&mut x, ", Chrox system ");
+    tmib(&mut x, p.sys_hi - p.sys_lo + 1);
+    tput(&mut x, ", data ");
+    tmib(&mut x, p.dat_hi - p.dat_lo + 1);
+    tput(&mut x, "; the disk boots by itself (\\EFI\\BOOT\\BOOTX64.EFI)");
+    isay(t, &x);
+    add_boot_entry(t, 0, p.esp_first, p.esp_last, elo, ehi, "\\EFI\\BOOT\\BOOTX64.EFI");
+    true
+}
+
+// ───── コマンドと画面 / commands and screen ─────
+fn disk_list(t: Id<terms>) {
+    let mut a = tnew();
+    let mut ok = false;
+    for d in disks {
+        ok = disks[d].ok;
+        if !ok {
+            tput(&mut a, "disk: no NVMe disk (QEMU: -drive file=disk.img,if=none,id=d0 -device nvme,serial=1,drive=d0)");
+        } else {
+            tput(&mut a, "NVMe ");
+            dtrim(&mut a, &disks[d].model, 40);
+            tput(&mut a, "  ");
+            tnum(&mut a, disks[d].nsze * (disks[d].ss as u64) / 1048576);
+            tput(&mut a, " MiB  ");
+            tnum(&mut a, disks[d].ss as u64);
+            tput(&mut a, "-byte sectors  ");
+            if disks[d].gpt {
+                tput(&mut a, "GPT, ");
+                tnum(&mut a, disks[d].nparts as u64);
+                tput(&mut a, " partition(s)");
+            } else {
+                tput(&mut a, if disks[d].gpt_err == 1 { "no GPT" } else { "GPT damaged" });
+            }
+        }
+    }
+    term_line(t, &a);
+    if !ok { return; }
+    for p in gparts {
+        let mut x = tnew();
+        tput(&mut x, "  #");
+        tnum(&mut x, (gparts[p].idx + 1) as u64);
+        tput(&mut x, "  ");
+        tnum(&mut x, gparts[p].first);
+        tput(&mut x, "..");
+        tnum(&mut x, gparts[p].last);
+        tput(&mut x, "  ");
+        tmib(&mut x, gparts[p].last - gparts[p].first + 1);
+        tput(&mut x, "  ");
+        tput(&mut x, type_name(gparts[p].tlo, gparts[p].thi));
+        if gparts[p].nlen > 0 {
+            tput(&mut x, "  \"");
+            for k in 0..gparts[p].nlen { tbyte(&mut x, gparts[p].name[k as usize]); }
+            tput(&mut x, "\"");
+        }
+        term_line(t, &x);
+    }
+    let g = largest_gap();
+    let mut f = tnew();
+    if g.hi >= g.lo {
+        tput(&mut f, "  largest unallocated space: ");
+        tmib(&mut f, g.hi - g.lo + 1);
+        tput(&mut f, " at sector ");
+        tnum(&mut f, g.lo);
+    } else {
+        tput(&mut f, "  no unallocated space");
+    }
+    term_line(t, &f);
+}
+
+fn disk_command(t: Id<terms>, line: &[u8; 160], a: &Args) {
+    if arg_is(line, a, 1, "rescan") { gpt_read(); }
+    disk_list(t);
+}
+
+fn install_command(t: Id<terms>, line: &[u8; 160], a: &Args) {
+    if arg_is(line, a, 1, "dualboot") || arg_is(line, a, 1, "dual") {
+        if !arg_is(line, a, 2, "yes") {
+            plan_show(Some(t));
+            term_puts(t, "install: type  install dualboot yes  to install next to the existing systems (nothing existing is changed)\n");
+            return;
+        }
+        inst_dual(Some(t));
+        return;
+    }
+    if arg_is(line, a, 1, "clean") || arg_is(line, a, 1, "wholedisk") {
+        if !arg_is(line, a, 2, "ERASE") {
+            plan_show(Some(t));
+            term_puts(t, "install: this ERASES the whole disk. Type  install clean ERASE  to go on\n");
+            return;
+        }
+        inst_clean(Some(t));
+        return;
+    }
+    plan_show(Some(t));
+    term_puts(t, "install: install dualboot yes | install clean ERASE   (or open the Installer app)\n");
+}
+
+fn disk_summary(t: &mut Txt) {
+    for d in disks {
+        if !disks[d].ok { tput(t, "no NVMe disk"); } else {
+            tput(t, "NVMe ");
+            tnum(t, disks[d].nsze * (disks[d].ss as u64) / 1048576);
+            tput(t, " MiB, ");
+            if disks[d].gpt {
+                tnum(t, disks[d].nparts as u64);
+                tput(t, " partition(s)");
+            } else {
+                tput(t, "no GPT");
+            }
+        }
+    }
+}
+
+fn install_opened() {
+    for l in ilogs { ilogs[l].n = 0; }
+    gpt_read();
+    plan_show(None);
+}
+
+fn install_draw(r: &Rect) {
+    fill(r.x, r.y, r.w, r.h, C_PANEL);
+    let x = r.x + 20;
+    let mut y = r.y + 14;
+    text(x, y, "Install Chrox 1.0", C_TEXT);
+    y += 26;
+    let mut s = tnew();
+    disk_summary(&mut s);
+    draw_txt(x, y, &s, C_MUTED);
+    y += 26;
+    // パーティションの帯 / the partition bar
+    let nsze = dnsze();
+    if nsze > 0 {
+        let bw = r.w - 40;
+        round_rect(x, y, bw, 22, 4, 0x00dfe4ec);
+        for p in gparts {
+            let a = ((gparts[p].first as f64) * (bw as f64) / (nsze as f64)) as i32;
+            let b = ((gparts[p].last as f64) * (bw as f64) / (nsze as f64)) as i32;
+            let col = if gparts[p].tlo == T_ESP_LO { 0x00f5a623 } else if gparts[p].tlo == T_CHROX_LO || gparts[p].tlo == T_CDATA_LO { C_ACCENT }
+                else if gparts[p].tlo == T_MSDATA_LO || gparts[p].tlo == T_MSR_LO || gparts[p].tlo == T_WINRE_LO { 0x003a86d9 } else { 0x0034c77b };
+            fill(x + a, y + 2, max(b - a, 2), 18, col);
+        }
+        y += 30;
+        text(x, y, "orange: ESP   blue: Windows   green: other   accent: Chrox   grey: unallocated", C_MUTED);
+    }
+    y += 30;
+    let p1 = plan_dual();
+    let p2 = plan_clean();
+    button(x, y, 300, "Dual boot (keep everything)", p1.ok);
+    let mut armed: u64 = 0;
+    for d in disks { armed = disks[d].armed; }
+    let hot = armed != 0 && timer_now() - armed < timer_freq() * 6;
+    button(x + 316, y, 300, if hot { "Click again: ERASE the disk" } else { "Whole disk (erase)" }, hot);
+    y += 40;
+    text(x, y, if p1.ok { "Dual boot uses only unallocated space and free ESP clusters." } else { plan_why(p1.why) }, if p1.ok { C_MUTED } else { C_WARN });
+    y += 22;
+    if !p2.ok { text(x, y, plan_why(p2.why), C_WARN); }
+    y += 30;
+    for l in ilogs {
+        for k in 0..ilogs[l].n {
+            let n = ilogs[l].len[k as usize] as u64;
+            let mut row: [u8; 200] = [0; 200];
+            for j in 0..n { row[j] = ilogs[l].b[(k as u64 * 200 + j) as usize]; }
+            draw_bytes(x, y, &row, n, C_TEXT);
+            y += 20;
+        }
+    }
+}
+
+fn install_click(x: i32, y: i32) {
+    // ボタンは y = 14 + 26 + 26 + 30 + 30 = 126 / the buttons are at y = 126 (with a disk)
+    let by: i32 = if dnsze() > 0 { 126 } else { 96 };
+    if hit(x, y, 20, by, 300, 28) {
+        if plan_dual().ok { inst_dual(None); } else { plan_show(None); }
+    }
+    if hit(x, y, 336, by, 300, 28) {
+        let mut armed: u64 = 0;
+        for d in disks { armed = disks[d].armed; }
+        if armed != 0 && timer_now() - armed < timer_freq() * 6 {
+            for d in disks { disks[d].armed = 0; }
+            inst_clean(None);
+        } else {
+            for d in disks { disks[d].armed = timer_now(); }
+            isays(None, "Whole disk: click the red button again within 6 seconds to ERASE the disk");
+        }
+    }
+    dirty_app(APP_INSTALL);
+}

@@ -1,0 +1,1507 @@
+// ───────────── 80_audio.fsc — Chrox 1.0: audio on core 1 (Intel High Definition Audio, f64 DSP) ─────────────
+// SPDX-License-Identifier: Apache-2.0
+//
+// コア 1 は音声だけを受け持つ（ほかの仕事を混ぜないので 2 ms の刻みを外さない）。
+//   - コントローラ: Intel HD Audio（PCI クラス 04:03）。レジスタは bind_mmio、CORB / RIRB・BDL・再生バッファは dma
+//   - コーデック: 関数グループを数え、出力ピンから DAC までの道（ミキサー・セレクタ経由も可）を深さ優先で探す
+//   - ビットパーフェクト: ソースの整数 PCM をそのまま DMA のバッファへ書く。音量・リサンプル・ディザは一切かけない。
+//     コーデックが対応しないレート・ビット数は変換せずに断る。道の上のアンプはすべて 0 dB（ゲイン = オフセット）
+//   - 3D: f64 の DSP。Brown・Duda の構造モデル（ITD = Woodworth、頭の陰 = 1 極 1 零のシェルフ、耳介の 5 つの反射）で
+//     左右の耳の信号を作り、音量をかけ、TPDF ディザ（±1 LSB の三角分布）を足して出力のビット数へ丸める
+// Core 1 does audio only (nothing else runs there, so the 2 ms tick is never missed).
+//   - controller: Intel HD Audio (PCI class 04:03); registers through bind_mmio, CORB / RIRB, BDL and the cyclic buffer in dma
+//   - codec: function groups are enumerated and a path from an output pin to a DAC (through mixers / selectors) is found
+//     depth first
+//   - bit-perfect: the integer PCM of the source goes into the DMA buffer untouched: no volume, no resampling, no dither.
+//     Rates and depths the codec does not support are refused instead of converted; every amplifier on the path is 0 dB
+//   - 3D: f64 DSP with the structural model of Brown and Duda (Woodworth ITD, one-pole one-zero head shadow, five pinna
+//     echoes), then the volume, TPDF dither (triangular, ±1 LSB) and rounding to the output depth
+
+const AREQ_TONE: u32 = 1;
+const AREQ_TEST: u32 = 2;
+const AREQ_DEMO3D: u32 = 3;
+const AREQ_STOP: u32 = 4;
+const AREQ_CONFIG: u32 = 5;
+const AREQ_CHIME: u32 = 6;
+
+const SRC_NONE: u32 = 0;
+const SRC_TONE: u32 = 1;
+const SRC_TEST: u32 = 2;
+const SRC_3D: u32 = 3;
+const SRC_CHIME: u32 = 4;
+
+const ABUF: u64 = 262144;
+const NBDE: u32 = 8;
+const LEAD_MS: u64 = 120;
+const PI: f64 = 3.141592653589793;
+
+// ───── レジスタ（BAR0）。幅どおりに読み書きするため、自然な整列の構造体にする ─────
+// ───── registers (BAR0); a naturally aligned struct so that every register is accessed with its own width ─────
+struct HdaStream { ctl: u16, ctl_hi: u8, sts: u8, lpib: u32, cbl: u32, lvi: u16, fifow: u16, fifos: u16, fmt: u16,
+                   pad: u32, bdpl: u32, bdpu: u32 }
+struct HdaRegs { gcap: u16, vmin: u8, vmaj: u8, outpay: u16, inpay: u16, gctl: u32, wakeen: u16, statests: u16,
+                 gsts: u16, pad0: u16, pad1: u32, outstrmpay: u16, instrmpay: u16, pad2: u32, intctl: u32, intsts: u32,
+                 pad3: u32, pad4: u32, walclk: u32, pad5: u32, ssync: u32, pad6: u32,
+                 corblbase: u32, corbubase: u32, corbwp: u16, corbrp: u16, corbctl: u8, corbsts: u8, corbsize: u8, pad7: u8,
+                 rirblbase: u32, rirbubase: u32, rirbwp: u16, rintcnt: u16, rirbctl: u8, rirbsts: u8, rirbsize: u8, pad8: u8,
+                 icoi: u32, icii: u32, icis: u16, pad9: u16, pad10: u32, dpiblbase: u32, dpibubase: u32, pad11: u32, pad12: u32,
+                 sd: [HdaStream; 30] }
+
+#[wire(le)] struct Bde { addr: u64, len: u32, ioc: u32 }
+
+dma corb: [u32; 256];
+dma rirb: [u32; 512];
+dma bdl: [Bde; 8];
+dma abuf: [u8; 262144];
+
+// ───── 共有の状態（コア 1 が書き、コア 0 が読む: critical） / shared state (core 1 writes, core 0 reads: critical) ─────
+struct AudioState { mode: u32, rate: u32, bits: u32, volume: u32, ok: bool, playing: bool, src: u32, vendor: u32, devid: u32,
+                    cad: u32, dac: u32, pin: u32, pin_dev: u32, rates: u32, sizes: u32, fmt: u32, frames: u64, underruns: u32,
+                    run_rate: u32, run_bits: u32, found: bool, az10: i32 }
+shared arena auds: AudioState[1];
+
+struct AudioReq { kind: u32, term: Option<Id<terms>>, a: u64, b: u64 }
+chan aq: own AudioReq[8];
+struct AudioAns { term: Option<Id<terms>>, text: [u8; 200], len: u32, done: bool }
+chan aans: own AudioAns[16];
+
+// ───── コア 1 だけの状態 / state of core 1 only ─────
+struct AudPriv { bar: u64, imm: bool, corb_n: u32, rirb_n: u32, rirb_rp: u32, cad: u32, afg: u32, dac: u32, pin: u32, sd: u32,
+                 fmt: u32, rate: u32, bits: u32, bpf: u64, wpos: u64, running: bool, src: u32, left: u64, total: u64,
+                 idle: u64, term: Option<Id<terms>>, mode: u32,
+                 osc_c: f64, osc_s: f64, osc_dc: f64, osc_ds: f64, osc_n: u32, amp: f64,
+                 rng: u64, pat: u32, n: u64, env: f64, lp: f64, az: f64, az_step: f64, gain: f64 }
+shared arena apriv: AudPriv[1];
+
+struct Wid { nid: u32, caps: u32, pincap: u32, cfg: u32, conn: [u32; 16], nconn: u32 }
+shared arena wids: Wid[128];
+
+// 3D の DSP の状態（耳ごとの遅延線と頭の陰のフィルタ） / 3D DSP state (per-ear delay lines and head-shadow filters)
+struct Dsp { hist: [f64; 256], hw: u32, pl: [f64; 128], pr: [f64; 128], pw: u32,
+             xl: f64, yl: f64, xr: f64, yr: f64, b0l: f64, b1l: f64, a1l: f64, b0r: f64, b1r: f64, a1r: f64,
+             dl: f64, dr: f64, tl: [f64; 5], tr: [f64; 5] }
+shared arena dsps: Dsp[1];
+
+fn audio_state_init() {
+    auds.alloc(AudioState { mode: 0, rate: 48000, bits: 16, volume: 70, ok: false, playing: false, src: 0, vendor: 0, devid: 0,
+                            cad: 0, dac: 0, pin: 0, pin_dev: 0, rates: 0, sizes: 0, fmt: 0, frames: 0, underruns: 0,
+                            run_rate: 0, run_bits: 0, found: false, az10: 0 });
+}
+
+// ───── f64 の小道具（libm は使わない） / f64 helpers (no libm) ─────
+fn floor_f64(x: f64) -> f64 {
+    let t = x as i64;
+    let f = t as f64;
+    if f > x { f - 1.0 } else { f }
+}
+
+// sin: [-π, π] へ畳んでから 20 項のテイラー級数（設定のときだけ使う） / folded to [-π, π], then 20 Taylor terms
+fn sin_f64(x: f64) -> f64 {
+    let tau = 2.0 * PI;
+    let mut y = x;
+    if y > PI || y < -PI {
+        let k = floor_f64(y / tau + 0.5);
+        y = y - k * tau;
+    }
+    let y2 = y * y;
+    let mut term = y;
+    let mut sum = y;
+    let mut n: u32 = 1;
+    while n < 20 {
+        let d = ((2 * n) * (2 * n + 1)) as f64;
+        term = (0.0 - term) * y2 / d;
+        sum = sum + term;
+        n += 1;
+    }
+    sum
+}
+
+fn cos_f64(x: f64) -> f64 { sin_f64(x + PI / 2.0) }
+
+// xorshift64 と一様乱数 [0, 1) / xorshift64 and a uniform number in [0, 1)
+fn rng_next(s: &mut u64) -> u64 {
+    let mut x = *s;
+    x = x ^ (x << 13);
+    x = x ^ (x >> 7);
+    x = x ^ (x << 17);
+    *s = x;
+    x
+}
+
+fn rng_unit(s: &mut u64) -> f64 {
+    ((rng_next(s) >> 11) as f64) * (1.0 / 9007199254740992.0)
+}
+
+// TPDF ディザで b ビットの整数へ丸める（x は ±1.0 が満点） / round to b bits with TPDF dither (x: ±1.0 is full scale)
+fn quantize(x: f64, bits: u32, s: &mut u64) -> i64 {
+    let one: i64 = 1;
+    let full = (one << (bits - 1)) as f64;
+    let d = rng_unit(s) - rng_unit(s);
+    let v = x * full + d;
+    let q = floor_f64(v + 0.5) as i64;
+    let hi = (one << (bits - 1)) - 1;
+    let lo = 0 - (one << (bits - 1));
+    if q > hi { hi } else if q < lo { lo } else { q }
+}
+
+// サンプル 1 つを DMA のバッファへ（16 ビットはそのまま、20 / 24 ビットは 32 ビットの器の上位へ寄せる）
+// one sample into the DMA buffer (16 bits as is; 20 / 24 bits left-justified in a 32-bit container)
+fn put_s(pos: u64, v: i64, bits: u32) {
+    let size: u64 = if bits == 16 { 2 } else { 4 };
+    if pos + size > ABUF { return; }
+    if bits == 16 {
+        let u = (v as u64) & 0xffff;
+        abuf[pos] = (u & 255) as u8;
+        abuf[pos + 1] = (u >> 8) as u8;
+    } else {
+        let sh: u32 = if bits == 24 { 8 } else if bits == 20 { 12 } else { 0 };
+        let u = ((v as u64) << sh) & 0xffff_ffff;
+        abuf[pos] = (u & 255) as u8;
+        abuf[pos + 1] = ((u >> 8) & 255) as u8;
+        abuf[pos + 2] = ((u >> 16) & 255) as u8;
+        abuf[pos + 3] = ((u >> 24) & 255) as u8;
+    }
+}
+
+fn spin_ms(n: u64) {
+    let t0 = timer_now();
+    while timer_now() - t0 < ms(n) { cpu_relax(); }
+}
+
+// ───── コーデックへの命令（CORB / RIRB、だめなら即値の命令） / codec verbs (CORB / RIRB, else the immediate interface) ─────
+fn verb12(cad: u32, nid: u32, v: u32, payload: u32) -> u32 {
+    ((cad & 15) << 28) | ((nid & 0xff) << 20) | ((v & 0xfff) << 8) | (payload & 0xff)
+}
+
+fn verb4(cad: u32, nid: u32, v: u32, payload: u32) -> u32 {
+    ((cad & 15) << 28) | ((nid & 0xff) << 20) | ((v & 15) << 16) | (payload & 0xffff)
+}
+
+// 答え（時間切れは 0xffff_ffff） / the response (0xffff_ffff on timeout)
+fn hda_send(v: u32) -> u32 {
+    let mut bar: u64 = 0;
+    let mut imm = false;
+    let mut cn: u32 = 256;
+    let mut rn: u32 = 256;
+    let mut rp: u32 = 0;
+    for p in apriv {
+        bar = apriv[p].bar;
+        imm = apriv[p].imm;
+        cn = apriv[p].corb_n;
+        rn = apriv[p].rirb_n;
+        rp = apriv[p].rirb_rp;
+    }
+    if bar == 0 { return 0xffff_ffff; }
+    let r = bind_mmio(HdaRegs, bar);
+    if imm {
+        let t0 = timer_now();
+        while (r.icis & 1) != 0 && timer_now() - t0 < ms(5) { cpu_relax(); }
+        r.icis = 2;
+        r.icoi = v;
+        r.icis = 1;
+        let t1 = timer_now();
+        while timer_now() - t1 < ms(20) {
+            if (r.icis & 2) != 0 {
+                let resp = r.icii;
+                r.icis = 2;
+                return resp;
+            }
+            cpu_relax();
+        }
+        return 0xffff_ffff;
+    }
+    let wp = ((r.corbwp as u32) + 1) % cn;
+    corb[wp as usize] = v;
+    r.corbwp = wp as u16;
+    let t0 = timer_now();
+    loop {
+        let w = (r.rirbwp as u32) & 0xff;
+        if w != rp {
+            rp = (rp + 1) % rn;
+            let resp = rirb[(rp * 2) as usize];
+            let ex = rirb[(rp * 2 + 1) as usize];
+            r.rirbsts = 5;
+            for p in apriv { apriv[p].rirb_rp = rp; }
+            // 頼んでいない答え（ジャックの抜き差しなど）は飛ばす / skip unsolicited responses (jack events and so on)
+            if (ex & 0x10) == 0 { return resp; }
+        } else if timer_now() - t0 > ms(20) {
+            for p in apriv { apriv[p].rirb_rp = rp; }
+            return 0xffff_ffff;
+        } else {
+            cpu_relax();
+        }
+    }
+}
+
+fn hcmd(cad: u32, nid: u32, v: u32, payload: u32) -> u32 { hda_send(verb12(cad, nid, v, payload)) }
+fn hparam(cad: u32, nid: u32, p: u32) -> u32 { hcmd(cad, nid, 0xf00, p) }
+
+// ───── コントローラの初期化 / controller bring-up ─────
+fn hda_reset(bar: u64) -> bool {
+    let r = bind_mmio(HdaRegs, bar);
+    r.corbctl = 0;
+    r.rirbctl = 0;
+    let t0 = timer_now();
+    while ((r.corbctl & 2) != 0 || (r.rirbctl & 2) != 0) && timer_now() - t0 < ms(10) { cpu_relax(); }
+    r.gctl = r.gctl & 0xffff_fffe;
+    let t1 = timer_now();
+    while (r.gctl & 1) != 0 && timer_now() - t1 < ms(100) { cpu_relax(); }
+    spin_ms(1);
+    r.gctl = r.gctl | 1;
+    let t2 = timer_now();
+    while (r.gctl & 1) == 0 && timer_now() - t2 < ms(100) { cpu_relax(); }
+    if (r.gctl & 1) == 0 { return false; }
+    // コーデックが番地を求めるまで 521 µs 以上待つ / codecs need 521 µs to ask for an address
+    spin_ms(2);
+    true
+}
+
+// CORB と RIRB（大きさは対応する最大: 256 / 16 / 2） / CORB and RIRB (the largest size supported: 256 / 16 / 2)
+fn hda_rings(bar: u64) -> bool {
+    let r = bind_mmio(HdaRegs, bar);
+    let cp = corb.phys();
+    r.corblbase = (cp & 0xffff_ffff) as u32;
+    r.corbubase = (cp >> 32) as u32;
+    let cs = r.corbsize;
+    let mut cn: u32 = 2;
+    let mut ccode: u8 = 0;
+    if (cs & 0x40) != 0 { cn = 256; ccode = 2; } else if (cs & 0x20) != 0 { cn = 16; ccode = 1; }
+    r.corbsize = (cs & 0xfc) | ccode;
+    r.corbrp = 0x8000;
+    let t0 = timer_now();
+    while (r.corbrp & 0x8000) == 0 && timer_now() - t0 < ms(2) { cpu_relax(); }
+    r.corbrp = 0;
+    let t1 = timer_now();
+    while (r.corbrp & 0x8000) != 0 && timer_now() - t1 < ms(2) { cpu_relax(); }
+    r.corbwp = 0;
+    let rp = rirb.phys();
+    r.rirblbase = (rp & 0xffff_ffff) as u32;
+    r.rirbubase = (rp >> 32) as u32;
+    let rs = r.rirbsize;
+    let mut rn: u32 = 2;
+    let mut rcode: u8 = 0;
+    if (rs & 0x40) != 0 { rn = 256; rcode = 2; } else if (rs & 0x20) != 0 { rn = 16; rcode = 1; }
+    r.rirbsize = (rs & 0xfc) | rcode;
+    r.rirbwp = 0x8000;
+    r.rintcnt = 0xff;
+    r.rirbsts = 5;
+    r.rirbctl = 2;
+    r.corbctl = 2;
+    let t2 = timer_now();
+    while (r.corbctl & 2) == 0 && timer_now() - t2 < ms(5) { cpu_relax(); }
+    for p in apriv {
+        apriv[p].corb_n = cn;
+        apriv[p].rirb_n = rn;
+        apriv[p].rirb_rp = 0;
+    }
+    (r.corbctl & 2) != 0
+}
+
+// ───── コーデックの部品 / codec widgets ─────
+fn conn_list(cad: u32, nid: u32, out: &mut [u32; 16]) -> u32 {
+    let lp = hparam(cad, nid, 0x0e);
+    if lp == 0xffff_ffff { return 0; }
+    let long = (lp & 0x80) != 0;
+    let len = min(lp & 0x7f, 32);
+    let per: u32 = if long { 2 } else { 4 };
+    let mut n: u32 = 0;
+    let mut prev: u32 = 0;
+    let mut i: u32 = 0;
+    while i < len && n < 16 {
+        let resp = hcmd(cad, nid, 0xf02, i);
+        for k in 0..per {
+            if i + k < len && n < 16 {
+                let e = if long { (resp >> (16 * k)) & 0xffff } else { (resp >> (8 * k)) & 0xff };
+                let range = if long { (e & 0x8000) != 0 } else { (e & 0x80) != 0 };
+                let id = if long { e & 0x7fff } else { e & 0x7f };
+                if range && prev != 0 && id > prev {
+                    let mut x = prev + 1;
+                    while x <= id && n < 16 {
+                        out[n as usize] = x;
+                        n += 1;
+                        x += 1;
+                    }
+                } else {
+                    out[n as usize] = id;
+                    n += 1;
+                }
+                prev = id;
+            }
+        }
+        i += per;
+    }
+    n
+}
+
+fn wid_caps(nid: u32) -> u32 {
+    let mut c: u32 = 0;
+    for w in wids {
+        if wids[w].nid == nid { c = wids[w].caps; }
+    }
+    c
+}
+
+// 出力ピンから DAC へ（深さ優先、6 段まで）。戻り値 = 道の長さ（0 = なし）
+// from an output pin to a DAC (depth first, up to 6 steps); returns the path length (0 = none)
+fn path_dfs(nid: u32, depth: u32, path: &mut [u32; 8], pidx: &mut [u32; 8]) -> u32 {
+    if depth >= 6 { return 0; }
+    for k in 0..depth {
+        if path[k as usize] == nid { return 0; }
+    }
+    path[depth as usize] = nid;
+    let mut ty: u32 = 99;
+    let mut conn: [u32; 16] = [0; 16];
+    let mut nconn: u32 = 0;
+    let mut digital = false;
+    for w in wids {
+        if wids[w].nid == nid {
+            ty = (wids[w].caps >> 20) & 15;
+            conn = wids[w].conn;
+            nconn = wids[w].nconn;
+            digital = (wids[w].caps & (1 << 9)) != 0;
+        }
+    }
+    if ty == 0 { return if digital { 0 } else { depth + 1 }; }
+    if ty == 4 && depth > 0 { return 0; }
+    if ty != 4 && ty != 2 && ty != 3 { return 0; }
+    for i in 0..nconn {
+        pidx[depth as usize] = i;
+        let n = path_dfs(conn[i as usize], depth + 1, path, pidx);
+        if n > 0 { return n; }
+    }
+    0
+}
+
+// ピンの点数（ライン出力・ヘッドホン > スピーカー > その他。つながっていない・デジタルは低い）
+// a score for an output pin (line out, headphones > speaker > others; unconnected or digital ones score low)
+fn pin_score(caps: u32, pincap: u32, cfg: u32) -> u32 {
+    if (pincap & 0x10) == 0 { return 0; }
+    if ((cfg >> 30) & 3) == 1 { return 0; }
+    if (caps & (1 << 9)) != 0 { return 2; }
+    let dev = (cfg >> 20) & 15;
+    if dev == 0 || dev == 2 { 30 } else if dev == 1 { 20 } else if dev == 4 || dev == 5 { 2 } else { 8 }
+}
+
+// コーデック cad を調べ、出力の道が見つかれば true / scan codec cad; true when an output path was found
+fn codec_scan(cad: u32) -> bool {
+    let vendor = hparam(cad, 0, 0);
+    if vendor == 0xffff_ffff || vendor == 0 { return false; }
+    let sub = hparam(cad, 0, 4);
+    let start = (sub >> 16) & 0xff;
+    let cnt = min(sub & 0xff, 8);
+    let mut afg: u32 = 0;
+    for k in 0..cnt {
+        if afg == 0 && (hparam(cad, start + k, 5) & 0xff) == 1 { afg = start + k; }
+    }
+    if afg == 0 { return false; }
+    hcmd(cad, afg, 0x705, 0);
+    spin_ms(2);
+    // 部品の表 / the widget table
+    let mut old: [Option<Id<wids>>; 128] = [None; 128];
+    let mut no: usize = 0;
+    for w in wids {
+        if no < 128 {
+            old[no] = Some(w);
+            no += 1;
+        }
+    }
+    for k in 0..no {
+        if let Some(w) = old[k] { wids.free(w); }
+    }
+    let ws = hparam(cad, afg, 4);
+    let wstart = (ws >> 16) & 0xff;
+    let wcnt = min(ws & 0xff, 120);
+    for i in 0..wcnt {
+        let nid = wstart + i;
+        let caps = hparam(cad, nid, 9);
+        let ty = (caps >> 20) & 15;
+        let mut pincap: u32 = 0;
+        let mut cfg: u32 = 0;
+        if ty == 4 {
+            pincap = hparam(cad, nid, 0x0c);
+            cfg = hcmd(cad, nid, 0xf1c, 0);
+        }
+        let mut conn: [u32; 16] = [0; 16];
+        let mut nconn: u32 = 0;
+        if (caps & (1 << 8)) != 0 { nconn = conn_list(cad, nid, &mut conn); }
+        wids.alloc(Wid { nid: nid, caps: caps, pincap: pincap, cfg: cfg, conn: conn, nconn: nconn });
+    }
+    // 点数の高いピンから道を探す / try pins from the highest score down
+    let mut tried: [u32; 16] = [0; 16];
+    let mut nt: u32 = 0;
+    while nt < 16 {
+        let mut best: u32 = 0;
+        let mut bscore: u32 = 0;
+        for w in wids {
+            let s = pin_score(wids[w].caps, wids[w].pincap, wids[w].cfg);
+            let mut seen = false;
+            for k in 0..nt {
+                if tried[k as usize] == wids[w].nid { seen = true; }
+            }
+            if ((wids[w].caps >> 20) & 15) == 4 && s > bscore && !seen {
+                bscore = s;
+                best = wids[w].nid;
+            }
+        }
+        if best == 0 { return false; }
+        tried[nt as usize] = best;
+        nt += 1;
+        let mut path: [u32; 8] = [0; 8];
+        let mut pidx: [u32; 8] = [0; 8];
+        let n = path_dfs(best, 0, &mut path, &mut pidx);
+        if n >= 2 {
+            path_setup(cad, afg, &path, &pidx, n);
+            let dac = path[(n - 1) as usize];
+            let mut pc = hparam(cad, dac, 0x0a);
+            if (wid_caps(dac) & (1 << 4)) == 0 || pc == 0 || pc == 0xffff_ffff { pc = hparam(cad, afg, 0x0a); }
+            let mut pcfg: u32 = 0;
+            for w in wids {
+                if wids[w].nid == best { pcfg = wids[w].cfg; }
+            }
+            for p in apriv {
+                apriv[p].cad = cad;
+                apriv[p].afg = afg;
+                apriv[p].dac = dac;
+                apriv[p].pin = best;
+            }
+            critical {
+                for s in auds {
+                    auds[s].found = true;
+                    auds[s].vendor = vendor;
+                    auds[s].cad = cad;
+                    auds[s].dac = dac;
+                    auds[s].pin = best;
+                    auds[s].pin_dev = (pcfg >> 20) & 15;
+                    auds[s].rates = pc & 0xfff;
+                    auds[s].sizes = (pc >> 16) & 31;
+                }
+            }
+            return true;
+        }
+    }
+    false
+}
+
+// 道の上の部品: 電源 D0、入力の選択、アンプ 0 dB（ミキサーの他の入力は消音）、ピンの出力と EAPD
+// widgets on the path: power D0, input selection, amplifiers at 0 dB (other mixer inputs muted), pin output and EAPD
+fn path_setup(cad: u32, afg: u32, path: &[u32; 8], pidx: &[u32; 8], n: u32) {
+    for k in 0..n {
+        let nid = path[k as usize];
+        let mut caps: u32 = 0;
+        let mut nconn: u32 = 0;
+        for w in wids {
+            if wids[w].nid == nid {
+                caps = wids[w].caps;
+                nconn = wids[w].nconn;
+            }
+        }
+        let ty = (caps >> 20) & 15;
+        hcmd(cad, nid, 0x705, 0);
+        if k + 1 < n && nconn > 1 && (ty == 3 || ty == 4) { hcmd(cad, nid, 0x701, pidx[k as usize]); }
+        if (caps & 4) != 0 {
+            let ac = if (caps & 8) != 0 { hparam(cad, nid, 0x12) } else { hparam(cad, afg, 0x12) };
+            let g = ac & 0x7f;
+            hda_send(verb4(cad, nid, 3, 0xb000 | g));
+        }
+        if (caps & 2) != 0 && k + 1 < n {
+            let ac = if (caps & 8) != 0 { hparam(cad, nid, 0x0d) } else { hparam(cad, afg, 0x0d) };
+            let g = ac & 0x7f;
+            for i in 0..min(nconn, 16) {
+                let chosen = i == pidx[k as usize];
+                if ty == 2 || chosen {
+                    let mute: u32 = if chosen { 0 } else { 0x80 };
+                    hda_send(verb4(cad, nid, 3, 0x7000 | (i << 8) | mute | g));
+                }
+            }
+        }
+    }
+    let pin = path[0];
+    let mut pc: u32 = 0;
+    for w in wids {
+        if wids[w].nid == pin { pc = wids[w].pincap; }
+    }
+    let ctl: u32 = 0x40 | (if (pc & 8) != 0 { 0x80 } else { 0 });
+    hcmd(cad, pin, 0x707, ctl);
+    if (pc & (1 << 16)) != 0 { hcmd(cad, pin, 0x70c, 2); }
+}
+
+// ───── ストリームの形式 / stream formats ─────
+// HDA の形式の語（PCM、2 チャネル）。対応しないレートは 0 / the HDA format word (PCM, 2 channels); 0 = unsupported rate
+fn fmt_word(rate: u32, bits: u32) -> u32 {
+    let base: u32 = if rate == 44100 { 0x4000 } else if rate == 88200 { 0x4800 } else if rate == 176400 { 0x5800 }
+        else if rate == 48000 { 0 } else if rate == 96000 { 0x0800 } else if rate == 192000 { 0x1800 }
+        else if rate == 32000 { 0x0a00 } else if rate == 22050 { 0x4100 } else if rate == 16000 { 0x0200 } else { 0xffff };
+    if base == 0xffff { return 0; }
+    let b: u32 = if bits == 16 { 0x10 } else if bits == 20 { 0x20 } else if bits == 24 { 0x30 } else if bits == 32 { 0x40 } else { 0 };
+    if b == 0 { return 0; }
+    base | b | 1
+}
+
+// コーデックの対応表の 1 ビット / the bit of the codec capability for a rate or a depth
+fn rate_bit(rate: u32) -> u32 {
+    if rate == 16000 { 2 } else if rate == 22050 { 3 } else if rate == 32000 { 4 } else if rate == 44100 { 5 }
+    else if rate == 48000 { 6 } else if rate == 88200 { 7 } else if rate == 96000 { 8 } else if rate == 176400 { 9 }
+    else if rate == 192000 { 10 } else { 31 }
+}
+
+fn bits_bit(bits: u32) -> u32 {
+    if bits == 16 { 1 } else if bits == 20 { 2 } else if bits == 24 { 3 } else if bits == 32 { 4 } else { 31 }
+}
+
+fn supported(rate: u32, bits: u32) -> bool {
+    let mut rates: u32 = 0;
+    let mut sizes: u32 = 0;
+    critical {
+        for s in auds {
+            rates = auds[s].rates;
+            sizes = auds[s].sizes;
+        }
+    }
+    let rb = rate_bit(rate);
+    let bb = bits_bit(bits);
+    rb < 31 && bb < 31 && (rates & (1 << rb)) != 0 && (sizes & (1 << bb)) != 0
+}
+
+// 3D のときの出力の深さ: 対応する最大（24 > 32 > 20 > 16） / output depth in 3D mode: the best supported
+fn best_bits() -> u32 {
+    let mut sizes: u32 = 0;
+    critical { for s in auds { sizes = auds[s].sizes; } }
+    if (sizes & 8) != 0 { 24 } else if (sizes & 16) != 0 { 32 } else if (sizes & 4) != 0 { 20 } else { 16 }
+}
+
+// ───── ストリーム / the stream ─────
+fn stream_stop() {
+    let mut bar: u64 = 0;
+    let mut sd: u32 = 0;
+    for p in apriv {
+        bar = apriv[p].bar;
+        sd = apriv[p].sd;
+        apriv[p].running = false;
+    }
+    if bar == 0 { return; }
+    let r = bind_mmio(HdaRegs, bar);
+    let i = sd as usize;
+    r.sd[i].ctl = r.sd[i].ctl & 0xfffd;
+    let t0 = timer_now();
+    while (r.sd[i].ctl & 2) != 0 && timer_now() - t0 < ms(5) { cpu_relax(); }
+    critical { for s in auds { auds[s].run_rate = 0; } }
+}
+
+// rate / bits で出力を始める（バッファは無音で満たしておく） / start output at rate / bits (the buffer starts silent)
+fn stream_start(rate: u32, bits: u32) -> bool {
+    let f = fmt_word(rate, bits);
+    if f == 0 { return false; }
+    stream_stop();
+    let mut bar: u64 = 0;
+    let mut sd: u32 = 0;
+    let mut cad: u32 = 0;
+    let mut dac: u32 = 0;
+    for p in apriv {
+        bar = apriv[p].bar;
+        sd = apriv[p].sd;
+        cad = apriv[p].cad;
+        dac = apriv[p].dac;
+    }
+    if bar == 0 { return false; }
+    // コーデック: 形式とストリーム番号 1、チャネル 0 / codec: the format, stream tag 1, channel 0
+    hda_send(verb4(cad, dac, 2, f));
+    hcmd(cad, dac, 0x706, 0x10);
+    for k in 0..ABUF { abuf[k] = 0; }
+    let base = abuf.phys();
+    let seg = ABUF / (NBDE as u64);
+    for i in 0..NBDE {
+        bdl[i as usize].addr = base + (i as u64) * seg;
+        bdl[i as usize].len = seg as u32;
+        bdl[i as usize].ioc = 0;
+    }
+    let r = bind_mmio(HdaRegs, bar);
+    let i = sd as usize;
+    r.sd[i].ctl = 0;
+    let t0 = timer_now();
+    while (r.sd[i].ctl & 2) != 0 && timer_now() - t0 < ms(5) { cpu_relax(); }
+    r.sd[i].ctl = 1;
+    let t1 = timer_now();
+    while (r.sd[i].ctl & 1) == 0 && timer_now() - t1 < ms(5) { cpu_relax(); }
+    r.sd[i].ctl = 0;
+    let t2 = timer_now();
+    while (r.sd[i].ctl & 1) != 0 && timer_now() - t2 < ms(5) { cpu_relax(); }
+    r.sd[i].sts = 0x1c;
+    let bp = bdl.phys();
+    r.sd[i].bdpl = (bp & 0xffff_ffff) as u32;
+    r.sd[i].bdpu = (bp >> 32) as u32;
+    r.sd[i].cbl = ABUF as u32;
+    r.sd[i].lvi = (NBDE - 1) as u16;
+    r.sd[i].fmt = f as u16;
+    r.sd[i].ctl_hi = 0x10;
+    let bpf: u64 = if bits == 16 { 4 } else { 8 };
+    // 先に LEAD_MS ぶんの無音を置いてから動かす / start with LEAD_MS of silence already in place
+    let lead = (rate as u64) * bpf * LEAD_MS / 1000 / bpf * bpf;
+    for p in apriv {
+        apriv[p].fmt = f;
+        apriv[p].rate = rate;
+        apriv[p].bits = bits;
+        apriv[p].bpf = bpf;
+        apriv[p].wpos = lead % ABUF;
+        apriv[p].running = true;
+        apriv[p].idle = 0;
+    }
+    r.sd[i].ctl = 2;
+    critical {
+        for s in auds {
+            auds[s].run_rate = rate;
+            auds[s].run_bits = bits;
+            auds[s].fmt = f;
+        }
+    }
+    true
+}
+
+// ───── 3D の DSP / the 3D DSP ─────
+// 方位 az（ラジアン、0 = 正面、+ = 右）に合わせて、耳ごとの遅延と頭の陰と耳介の反射を設定する
+// set per-ear delays, head-shadow filters and pinna echoes for azimuth az (radians, 0 = front, + = right)
+fn dsp_params(az: f64, rate: u32) {
+    let fs = rate as f64;
+    let a_over_c = 0.0875 / 343.0;
+    let w0 = 343.0 / 0.0875;
+    let k = fs / w0;
+    // 耳の軸からの角度（0..π） / the angle from each ear axis (0..π)
+    let tr = angle_from(az, PI / 2.0);
+    let tl = angle_from(az, 0.0 - PI / 2.0);
+    for d in dsps {
+        let al = 1.05 + 0.95 * cos_f64(tl / (150.0 * PI / 180.0) * PI);
+        let ar = 1.05 + 0.95 * cos_f64(tr / (150.0 * PI / 180.0) * PI);
+        dsps[d].b0l = (1.0 + al * k) / (1.0 + k);
+        dsps[d].b1l = (1.0 - al * k) / (1.0 + k);
+        dsps[d].a1l = (1.0 - k) / (1.0 + k);
+        dsps[d].b0r = (1.0 + ar * k) / (1.0 + k);
+        dsps[d].b1r = (1.0 - ar * k) / (1.0 + k);
+        dsps[d].a1r = (1.0 - k) / (1.0 + k);
+        dsps[d].dl = fs * (a_over_c + itd(tl, a_over_c));
+        dsps[d].dr = fs * (a_over_c + itd(tr, a_over_c));
+        // 耳介: τk = Ak cos(θ/2) sin(Dk · 90°) + Bk（44.1 kHz の標本数） / pinna echoes in samples at 44.1 kHz
+        let thl = clamp_f64(0.0 - az, 0.0 - PI / 2.0, PI / 2.0);
+        let thr = clamp_f64(az, 0.0 - PI / 2.0, PI / 2.0);
+        let sc = fs / 44100.0;
+        let ak: [f64; 5] = [1.0, 5.0, 5.0, 5.0, 5.0];
+        let bk: [f64; 5] = [2.0, 4.0, 7.0, 11.0, 13.0];
+        let dk: [f64; 5] = [1.0, 0.7071067811865476, 0.7071067811865476, 0.7071067811865476, 0.7071067811865476];
+        for j in 0..5 {
+            dsps[d].tl[j] = (ak[j] * cos_f64(thl / 2.0) * dk[j] + bk[j]) * sc;
+            dsps[d].tr[j] = (ak[j] * cos_f64(thr / 2.0) * dk[j] + bk[j]) * sc;
+        }
+    }
+}
+
+fn clamp_f64(x: f64, lo: f64, hi: f64) -> f64 { if x < lo { lo } else if x > hi { hi } else { x } }
+
+// 2 つの方位の差（0..π） / the difference between two azimuths (0..π)
+fn angle_from(az: f64, ear: f64) -> f64 {
+    let mut d = az - ear;
+    let tau = 2.0 * PI;
+    d = d - floor_f64(d / tau) * tau;
+    if d > PI { tau - d } else { d }
+}
+
+// Woodworth の ITD（耳の軸からの角度 θ） / the Woodworth ITD (θ from the ear axis)
+fn itd(theta: f64, a_over_c: f64) -> f64 {
+    if theta < PI / 2.0 { 0.0 - a_over_c * cos_f64(theta) } else { a_over_c * (theta - PI / 2.0) }
+}
+
+// 遅延線から小数の遅延で読む（線形補間） / read a delay line at a fractional delay (linear interpolation)
+fn tap256(h: &[f64; 256], w: u32, d: f64) -> f64 {
+    let di = floor_f64(d);
+    let fr = d - di;
+    let i = di as u32;
+    let a = h[((w + 256 - (i & 255)) & 255) as usize];
+    let b = h[((w + 256 - ((i + 1) & 255)) & 255) as usize];
+    a * (1.0 - fr) + b * fr
+}
+
+fn tap128(h: &[f64; 128], w: u32, d: f64) -> f64 {
+    let di = floor_f64(d);
+    let fr = d - di;
+    let i = di as u32;
+    let a = h[((w + 128 - (i & 127)) & 127) as usize];
+    let b = h[((w + 128 - ((i + 1) & 127)) & 127) as usize];
+    a * (1.0 - fr) + b * fr
+}
+
+// 1 標本: モノラル x から左右の耳 / one sample: from mono x to the two ears
+fn dsp_run(x: f64, outl: &mut f64, outr: &mut f64) {
+    for d in dsps {
+        let w = (dsps[d].hw + 1) & 255;
+        dsps[d].hist[w as usize] = x;
+        dsps[d].hw = w;
+        let ul = tap256(&dsps[d].hist, w, dsps[d].dl);
+        let ur = tap256(&dsps[d].hist, w, dsps[d].dr);
+        let vl = dsps[d].b0l * ul + dsps[d].b1l * dsps[d].xl - dsps[d].a1l * dsps[d].yl;
+        let vr = dsps[d].b0r * ur + dsps[d].b1r * dsps[d].xr - dsps[d].a1r * dsps[d].yr;
+        dsps[d].xl = ul;
+        dsps[d].yl = vl;
+        dsps[d].xr = ur;
+        dsps[d].yr = vr;
+        let pw = (dsps[d].pw + 1) & 127;
+        dsps[d].pl[pw as usize] = vl;
+        dsps[d].pr[pw as usize] = vr;
+        dsps[d].pw = pw;
+        let rho: [f64; 5] = [0.5, -1.0, 0.5, -0.25, 0.25];
+        let mut l = vl;
+        let mut r = vr;
+        for j in 0..5 {
+            l = l + rho[j] * tap128(&dsps[d].pl, pw, dsps[d].tl[j]);
+            r = r + rho[j] * tap128(&dsps[d].pr, pw, dsps[d].tr[j]);
+        }
+        *outl = l * 0.45;
+        *outr = r * 0.45;
+    }
+}
+
+// ───── ソース / sources ─────
+fn osc_set(hz: f64, rate: u32, amp: f64) {
+    let w = 2.0 * PI * hz / (rate as f64);
+    for p in apriv {
+        apriv[p].osc_c = 1.0;
+        apriv[p].osc_s = 0.0;
+        apriv[p].osc_dc = cos_f64(w);
+        apriv[p].osc_ds = sin_f64(w);
+        apriv[p].osc_n = 0;
+        apriv[p].amp = amp;
+    }
+}
+
+// 回転による正弦波（4096 標本ごとに長さを 1 へ戻す） / a sine by rotation (renormalised every 4096 samples)
+fn osc_next() -> f64 {
+    let mut v: f64 = 0.0;
+    for p in apriv {
+        let c = apriv[p].osc_c * apriv[p].osc_dc - apriv[p].osc_s * apriv[p].osc_ds;
+        let s = apriv[p].osc_s * apriv[p].osc_dc + apriv[p].osc_c * apriv[p].osc_ds;
+        apriv[p].osc_n += 1;
+        if apriv[p].osc_n >= 4096 {
+            apriv[p].osc_n = 0;
+            let m = 1.5 - 0.5 * (c * c + s * s);
+            apriv[p].osc_c = c * m;
+            apriv[p].osc_s = s * m;
+        } else {
+            apriv[p].osc_c = c;
+            apriv[p].osc_s = s;
+        }
+        v = apriv[p].osc_s * apriv[p].amp;
+    }
+    v
+}
+
+// フレームを作って書く / make frames and write them
+fn gen_frames(pos0: u64, frames: u64) {
+    let mut src: u32 = 0;
+    let mut bits: u32 = 16;
+    let mut bpf: u64 = 4;
+    let mut rate: u32 = 48000;
+    let mut mode: u32 = 0;
+    let mut rng: u64 = 1;
+    let mut pat: u32 = 1;
+    let mut left: u64 = 0;
+    let mut gain: f64 = 1.0;
+    for p in apriv {
+        src = apriv[p].src;
+        bits = apriv[p].bits;
+        bpf = apriv[p].bpf;
+        rate = apriv[p].rate;
+        mode = apriv[p].mode;
+        rng = apriv[p].rng;
+        pat = apriv[p].pat;
+        left = apriv[p].left;
+        gain = apriv[p].gain;
+    }
+    let half = bpf / 2;
+    let mut pos = pos0;
+    let mut f: u64 = 0;
+    while f < frames {
+        let mut lv: i64 = 0;
+        let mut rv: i64 = 0;
+        if left == 0 {
+            src = SRC_NONE;
+        }
+        if src == SRC_TEST {
+            // ビットパーフェクトの試験パターン（xorshift32、左 → 右の順） / the bit-perfect pattern (xorshift32, left then right)
+            pat = pat ^ (pat << 13);
+            pat = pat ^ (pat >> 17);
+            pat = pat ^ (pat << 5);
+            let a = pat;
+            pat = pat ^ (pat << 13);
+            pat = pat ^ (pat >> 17);
+            pat = pat ^ (pat << 5);
+            let b = pat;
+            if bits == 16 {
+                lv = ((a >> 16) as u16) as i16 as i64;
+                rv = ((b >> 16) as u16) as i16 as i64;
+            } else if bits == 32 {
+                lv = (a as i32) as i64;
+                rv = (b as i32) as i64;
+            } else {
+                let sh = 32 - bits;
+                lv = ((a as i32) as i64) >> sh;
+                rv = ((b as i32) as i64) >> sh;
+            }
+        } else if src == SRC_TONE || src == SRC_3D || src == SRC_CHIME {
+            let mut x: f64 = 0.0;
+            if src == SRC_TONE || src == SRC_CHIME {
+                x = osc_next();
+                if src == SRC_CHIME {
+                    for p in apriv {
+                        apriv[p].env = apriv[p].env * 0.99993;
+                        x = x * apriv[p].env;
+                    }
+                }
+            } else {
+                // 雑音のバースト（1 秒に 4 回）を頭の周りで回す / noise bursts (4 per second) circling the head
+                for p in apriv {
+                    let per = (rate as u64) / 4;
+                    if apriv[p].n % per == 0 { apriv[p].env = 1.0; }
+                    apriv[p].env = apriv[p].env * 0.9997;
+                    let wn = rng_unit(&mut rng) * 2.0 - 1.0;
+                    apriv[p].lp = apriv[p].lp + 0.35 * (wn - apriv[p].lp);
+                    x = apriv[p].lp * apriv[p].env * 0.8;
+                    apriv[p].n += 1;
+                    apriv[p].az = apriv[p].az + apriv[p].az_step;
+                    if apriv[p].az > PI { apriv[p].az = apriv[p].az - 2.0 * PI; }
+                }
+                if (f & 31) == 0 {
+                    let mut az: f64 = 0.0;
+                    for p in apriv { az = apriv[p].az; }
+                    dsp_params(az, rate);
+                    critical { for s in auds { auds[s].az10 = (az * 1800.0 / PI) as i32; } }
+                }
+            }
+            if mode == 1 {
+                let mut l: f64 = 0.0;
+                let mut r: f64 = 0.0;
+                dsp_run(x, &mut l, &mut r);
+                lv = quantize(l * gain, bits, &mut rng);
+                rv = quantize(r * gain, bits, &mut rng);
+            } else {
+                // ビットパーフェクト: 合成した音そのものを 1 度だけ丸める（音量はかけない）
+                // bit-perfect: the synthesised signal itself is rounded once (no volume)
+                lv = quantize(x, bits, &mut rng);
+                rv = lv;
+            }
+        }
+        put_s(pos, lv, bits);
+        put_s(pos + half, rv, bits);
+        pos = (pos + bpf) % ABUF;
+        if left > 0 { left -= 1; }
+        f += 1;
+    }
+    for p in apriv {
+        apriv[p].rng = rng;
+        apriv[p].pat = pat;
+        apriv[p].left = left;
+        if left == 0 { apriv[p].src = SRC_NONE; }
+    }
+}
+
+// DMA より LEAD_MS 先まで書き足す / top up to LEAD_MS ahead of the DMA engine
+fn audio_fill() -> u64 {
+    let mut bar: u64 = 0;
+    let mut sd: u32 = 0;
+    let mut running = false;
+    let mut wpos: u64 = 0;
+    let mut bpf: u64 = 4;
+    let mut rate: u32 = 48000;
+    let mut src: u32 = 0;
+    for p in apriv {
+        bar = apriv[p].bar;
+        sd = apriv[p].sd;
+        running = apriv[p].running;
+        wpos = apriv[p].wpos;
+        bpf = apriv[p].bpf;
+        rate = apriv[p].rate;
+        src = apriv[p].src;
+    }
+    if !running || bar == 0 { return 0; }
+    let r = bind_mmio(HdaRegs, bar);
+    // デバイスの読む位置: 信頼しない（バッファの中へ丸める） / the position read from the device: not trusted
+    let lp = min(r.sd[sd as usize].lpib as u64, ABUF - 1) / bpf * bpf;
+    let lead = min((rate as u64) * bpf * LEAD_MS / 1000, ABUF * 3 / 8) / bpf * bpf;
+    let mut ahead = (wpos + ABUF - lp) % ABUF;
+    let mut w = wpos;
+    if ahead > ABUF / 2 {
+        // 追い越された（書くのが遅れた） / the engine overtook us (an underrun)
+        critical { for s in auds { auds[s].underruns += 1; } }
+        w = (lp + bpf * 64) % ABUF;
+        ahead = bpf * 64;
+    }
+    if ahead >= lead { return 0; }
+    let frames = (lead - ahead) / bpf;
+    gen_frames(w, frames);
+    let mut done = false;
+    let mut term: Option<Id<terms>> = None;
+    let mut total: u64 = 0;
+    let mut nsrc: u32 = 0;
+    for p in apriv {
+        apriv[p].wpos = (w + frames * bpf) % ABUF;
+        nsrc = apriv[p].src;
+        if src != SRC_NONE && nsrc == SRC_NONE {
+            done = true;
+            term = apriv[p].term;
+            total = apriv[p].total;
+        }
+        if nsrc == SRC_NONE { apriv[p].idle += frames; } else { apriv[p].idle = 0; }
+    }
+    critical {
+        for s in auds {
+            auds[s].frames += frames;
+            auds[s].playing = nsrc != SRC_NONE;
+            auds[s].src = nsrc;
+        }
+    }
+    if done {
+        let mut t = tnew();
+        tput(&mut t, "audio: finished (");
+        tnum(&mut t, total);
+        tput(&mut t, " frames)");
+        aanswer(term, &t, true);
+    }
+    frames
+}
+
+// ───── 答え / answers ─────
+fn aanswer(term: Option<Id<terms>>, t: &Txt, done: bool) {
+    let mut a = own AudioAns { term: term, text: [0; 200], len: 0, done: done };
+    let n = min(t.n, 199);
+    for i in 0..n { a.text[i as usize] = t.b[i as usize]; }
+    a.text[n as usize] = 10;
+    a.len = n + 1;
+    aans.send(a);
+}
+
+fn audio_drain() -> u32 {
+    let mut n: u32 = 0;
+    loop {
+        match aans.recv() {
+            Some(a) => {
+                n += 1;
+                if let Some(t) = a.term {
+                    term_bytes(t, &a.text, a.len as u64);
+                    if a.done {
+                        if let Some(v) = terms.get_mut(t) { v.busy = false; }
+                    }
+                } else {
+                    let mut t = tnew();
+                    for i in 0..min(a.len, 90) {
+                        let c = a.text[i as usize];
+                        if c != 10 { tbyte(&mut t, c); }
+                    }
+                    toast_txt(&t);
+                }
+                drop(a);
+                dirty_taskbar();
+                dirty_app(APP_SET);
+            }
+            None => break,
+        }
+        if n > 32 { break; }
+    }
+    n
+}
+
+// ───── コア 1 / core 1 ─────
+fn hda_init() -> bool {
+    let pi = chrox_pci_find(4, 3, 0xff, 0);
+    if pi == 0xffff_ffff {
+        put_str("[audio] no HD Audio controller");
+        if chrox_pci_find(4, 1, 0xff, 0) != 0xffff_ffff { put_str(" (an AC97 controller is present: not supported)"); }
+        print_str("");
+        return false;
+    }
+    let bar = chrox_pci_bar(pi, 0);
+    if bar == 0 || chrox_pci_bar_size(pi, 0) < 0x4000 { return false; }
+    chrox_pci_enable(pi);
+    critical { for s in auds { auds[s].devid = chrox_pci_id(pi); } }
+    apriv.alloc(AudPriv { bar: bar, imm: false, corb_n: 256, rirb_n: 256, rirb_rp: 0, cad: 0, afg: 0, dac: 0, pin: 0, sd: 0,
+                          fmt: 0, rate: 48000, bits: 16, bpf: 4, wpos: 0, running: false, src: SRC_NONE, left: 0, total: 0,
+                          idle: 0, term: None, mode: 0,
+                          osc_c: 1.0, osc_s: 0.0, osc_dc: 1.0, osc_ds: 0.0, osc_n: 0, amp: 0.0,
+                          rng: 0x9e37_79b9_7f4a_7c15 ^ chrox_random64(), pat: 0x1234_5678, n: 0, env: 0.0, lp: 0.0,
+                          az: 0.0, az_step: 0.0, gain: 0.5 });
+    dsps.alloc(Dsp { hist: [0.0; 256], hw: 0, pl: [0.0; 128], pr: [0.0; 128], pw: 0,
+                     xl: 0.0, yl: 0.0, xr: 0.0, yr: 0.0, b0l: 1.0, b1l: 0.0, a1l: 0.0, b0r: 1.0, b1r: 0.0, a1r: 0.0,
+                     dl: 0.0, dr: 0.0, tl: [0.0; 5], tr: [0.0; 5] });
+    if !hda_reset(bar) {
+        print_str("[audio] HD Audio: the controller did not leave reset");
+        return false;
+    }
+    let r = bind_mmio(HdaRegs, bar);
+    let gcap = r.gcap as u32;
+    let iss = (gcap >> 8) & 15;
+    let oss = (gcap >> 12) & 15;
+    let codecs = (r.statests as u32) & 0x7fff;
+    if oss == 0 {
+        print_str("[audio] HD Audio: no output stream engine");
+        return false;
+    }
+    for p in apriv { apriv[p].sd = iss; }
+    if !hda_rings(bar) {
+        // CORB が動かない: 即値の命令で続ける / the CORB does not run: continue with immediate commands
+        for p in apriv { apriv[p].imm = true; }
+    }
+    let mut found = false;
+    for cad in 0..15 {
+        if !found && (codecs & (1 << cad)) != 0 {
+            if codec_scan(cad) { found = true; }
+        }
+    }
+    if !found && codecs == 0 {
+        // STATESTS が空のこともある: 0 番を試す / STATESTS may be empty: try codec 0
+        if codec_scan(0) { found = true; }
+    }
+    let mut t = tnew();
+    tput(&mut t, "[audio] HD Audio ");
+    thex(&mut t, chrox_pci_id(pi) as u64, 8);
+    tput(&mut t, ", ");
+    tnum(&mut t, oss as u64);
+    tput(&mut t, " output stream(s), codecs ");
+    thex(&mut t, codecs as u64, 4);
+    critical {
+        for s in auds {
+            if found {
+                tput(&mut t, ", codec ");
+                thex(&mut t, auds[s].vendor as u64, 8);
+                tput(&mut t, " pin ");
+                tnum(&mut t, auds[s].pin as u64);
+                tput(&mut t, " -> DAC ");
+                tnum(&mut t, auds[s].dac as u64);
+                tput(&mut t, ", rates ");
+                thex(&mut t, auds[s].rates as u64, 3);
+                tput(&mut t, " depths ");
+                thex(&mut t, auds[s].sizes as u64, 2);
+            } else {
+                tput(&mut t, ", no analog output path");
+            }
+        }
+    }
+    klog_txt(&t);
+    if !found { return false; }
+    let mut rate: u32 = 48000;
+    critical { for s in auds { rate = auds[s].rate; } }
+    if !supported(rate, 16) { rate = 48000; }
+    if !stream_start(rate, 16) {
+        print_str("[audio] HD Audio: the stream did not start");
+        return false;
+    }
+    critical { for s in auds { auds[s].ok = true; } }
+    true
+}
+
+fn core_audio(c: u64) {
+    let me = c as u32;
+    tick_start();
+    let ok = hda_init();
+    loop {
+        let t0 = timer_now();
+        let mut work: u64 = 0;
+        loop {
+            match aq.recv() {
+                Some(r) => {
+                    work += 1;
+                    audio_handle(r, ok);
+                }
+                None => break,
+            }
+        }
+        if ok { work += audio_fill(); }
+        let t1 = timer_now();
+        sleep_tick();
+        stat_add(me, t1 - t0, timer_now() - t0, work);
+    }
+}
+
+// 今の設定（モード・レート・深さ）に出力を合わせる。戻り値: 0 = 良い、1 = レート、2 = 深さが非対応
+// make the output follow the settings (mode, rate, depth); 0 = ok, 1 = unsupported rate, 2 = unsupported depth
+fn audio_apply() -> u32 {
+    let mut mode: u32 = 0;
+    let mut rate: u32 = 48000;
+    let mut bits: u32 = 16;
+    let mut vol: u32 = 70;
+    critical {
+        for s in auds {
+            mode = auds[s].mode;
+            rate = auds[s].rate;
+            bits = auds[s].bits;
+            vol = auds[s].volume;
+        }
+    }
+    let rb = rate_bit(rate);
+    let mut rates: u32 = 0;
+    critical { for s in auds { rates = auds[s].rates; } }
+    if rb >= 31 || (rates & (1 << rb)) == 0 { return 1; }
+    let ob = if mode == 1 { best_bits() } else { bits };
+    if !supported(rate, ob) { return 2; }
+    // 音量（3D だけ）: 0..100 を -60..0 dB に / volume (3D only): 0..100 maps to -60..0 dB
+    let db = (vol as f64) * 0.6 - 60.0;
+    let gain = if vol == 0 { 0.0 } else { pow10_20(db) };
+    for p in apriv {
+        apriv[p].mode = mode;
+        apriv[p].gain = gain;
+    }
+    let mut cur_rate: u32 = 0;
+    let mut cur_bits: u32 = 0;
+    let mut running = false;
+    for p in apriv {
+        cur_rate = apriv[p].rate;
+        cur_bits = apriv[p].bits;
+        running = apriv[p].running;
+    }
+    if !running || cur_rate != rate || cur_bits != ob {
+        if !stream_start(rate, ob) { return 1; }
+    }
+    0
+}
+
+// 10^(db / 20)（exp を使わず: 2 の累乗と 0.1 dB 刻みの掛け算） / 10^(db / 20) without libm
+fn pow10_20(db: f64) -> f64 {
+    // 1 dB = 1.1220184543019633、0.1 dB = 1.0115794542598986
+    let mut g: f64 = 1.0;
+    let mut d = 0.0 - db;
+    while d >= 1.0 {
+        g = g / 1.1220184543019633;
+        d = d - 1.0;
+    }
+    while d >= 0.1 {
+        g = g / 1.0115794542598986;
+        d = d - 0.1;
+    }
+    g
+}
+
+fn audio_handle(r: own AudioReq, ok: bool) {
+    let term = r.term;
+    let kind = r.kind;
+    let a = r.a;
+    let b = r.b;
+    drop(r);
+    if !ok {
+        let mut t = tnew();
+        tput(&mut t, "audio: no usable HD Audio output (Chrox 1.0 drives Intel HD Audio codecs)");
+        aanswer(term, &t, true);
+        return;
+    }
+    if kind == AREQ_STOP {
+        for p in apriv {
+            apriv[p].src = SRC_NONE;
+            apriv[p].left = 0;
+        }
+        critical { for s in auds { auds[s].playing = false; } }
+        let mut t = tnew();
+        tput(&mut t, "audio: stopped");
+        aanswer(term, &t, true);
+        return;
+    }
+    if kind == AREQ_CONFIG {
+        let e = audio_apply();
+        let mut t = tnew();
+        if e == 0 {
+            audio_line(&mut t);
+        } else if e == 1 {
+            tput(&mut t, "audio: this rate is not supported by the codec (bit-perfect output never resamples)");
+            restore_rate();
+        } else {
+            tput(&mut t, "audio: this bit depth is not supported by the codec");
+            restore_rate();
+        }
+        aanswer(term, &t, true);
+        return;
+    }
+    if kind == AREQ_DEMO3D {
+        critical { for s in auds { auds[s].mode = 1; } }
+    }
+    let e = audio_apply();
+    if e != 0 {
+        let mut t = tnew();
+        tput(&mut t, "audio: the selected rate / depth is not supported by the codec");
+        aanswer(term, &t, true);
+        return;
+    }
+    let mut rate: u32 = 48000;
+    for p in apriv { rate = apriv[p].rate; }
+    let mut t = tnew();
+    if kind == AREQ_TONE {
+        let hz = if a == 0 { 1000 } else { min(a, (rate as u64) / 2 - 1) };
+        let secs = if b == 0 { 2 } else { min(b, 60) };
+        osc_set(hz as f64, rate, 0.5);
+        for p in apriv {
+            apriv[p].src = SRC_TONE;
+            apriv[p].left = secs * (rate as u64);
+            apriv[p].total = secs * (rate as u64);
+            apriv[p].term = term;
+        }
+        tput(&mut t, "audio: ");
+        tnum(&mut t, hz);
+        tput(&mut t, " Hz sine at -6 dBFS for ");
+        tnum(&mut t, secs);
+        tput(&mut t, " s, ");
+        audio_line(&mut t);
+    } else if kind == AREQ_TEST {
+        let secs = if a == 0 { 1 } else { min(a, 30) };
+        for p in apriv {
+            apriv[p].src = SRC_TEST;
+            apriv[p].pat = 0x1234_5678;
+            apriv[p].left = secs * (rate as u64);
+            apriv[p].total = secs * (rate as u64);
+            apriv[p].term = term;
+        }
+        tput(&mut t, "audio: bit-perfect test pattern (xorshift32, seed 0x12345678) for ");
+        tnum(&mut t, secs);
+        tput(&mut t, " s, ");
+        audio_line(&mut t);
+    } else if kind == AREQ_DEMO3D {
+        let secs = if a == 0 { 8 } else { min(a, 60) };
+        for d in dsps {
+            for k in 0..256 { dsps[d].hist[k] = 0.0; }
+            for k in 0..128 {
+                dsps[d].pl[k] = 0.0;
+                dsps[d].pr[k] = 0.0;
+            }
+        }
+        for p in apriv {
+            apriv[p].src = SRC_3D;
+            apriv[p].left = secs * (rate as u64);
+            apriv[p].total = secs * (rate as u64);
+            apriv[p].term = term;
+            apriv[p].n = 0;
+            apriv[p].az = 0.0 - PI;
+            // 1 周 = 長さ全体 / one turn over the whole duration
+            apriv[p].az_step = 2.0 * PI / ((secs * (rate as u64)) as f64);
+        }
+        dsp_params(0.0 - PI, rate);
+        tput(&mut t, "audio: 3D demo, noise bursts circling the head once in ");
+        tnum(&mut t, secs);
+        tput(&mut t, " s (structural HRTF, f64, TPDF dither), ");
+        audio_line(&mut t);
+    } else if kind == AREQ_CHIME {
+        osc_set(880.0, rate, 0.35);
+        for p in apriv {
+            apriv[p].src = SRC_CHIME;
+            apriv[p].env = 1.0;
+            apriv[p].left = (rate as u64) * 3 / 2;
+            apriv[p].total = (rate as u64) * 3 / 2;
+            apriv[p].term = term;
+        }
+        tput(&mut t, "audio: chime");
+    }
+    if kind == AREQ_DEMO3D || kind == AREQ_TONE {
+        let mut mode: u32 = 0;
+        for p in apriv { mode = apriv[p].mode; }
+        if mode == 1 { dsp_params(0.0, rate); }
+        if kind == AREQ_DEMO3D { dsp_params(0.0 - PI, rate); }
+    }
+    critical { for s in auds { auds[s].playing = true; } }
+    aanswer(term, &t, false);
+}
+
+// 非対応だったら動いている設定へ戻す / back to the running settings after a refusal
+fn restore_rate() {
+    let mut rate: u32 = 48000;
+    let mut bits: u32 = 16;
+    for p in apriv {
+        rate = apriv[p].rate;
+        bits = apriv[p].bits;
+    }
+    critical {
+        for s in auds {
+            auds[s].rate = rate;
+            if auds[s].mode == 0 { auds[s].bits = bits; }
+        }
+    }
+}
+
+// 「48 kHz / 16-bit, bit-perfect」 / "48 kHz / 16-bit, bit-perfect"
+fn audio_line(t: &mut Txt) {
+    critical {
+        for s in auds {
+            let r = auds[s].run_rate;
+            if r == 0 { tput(t, "stopped"); } else {
+                if r % 1000 == 0 { tnum(t, (r / 1000) as u64); } else {
+                    tnum(t, (r / 1000) as u64);
+                    tbyte(t, 46);
+                    tnum(t, ((r % 1000) / 100) as u64);
+                }
+                tput(t, " kHz / ");
+                tnum(t, auds[s].run_bits as u64);
+                tput(t, "-bit, ");
+                tput(t, if auds[s].mode == 1 { "3D (HRTF, f64 DSP, TPDF dither)" } else { "bit-perfect" });
+            }
+        }
+    }
+}
+
+// ───── コア 0 側 / core 0 side ─────
+fn audio_mode() -> u32 { let mut v: u32 = 0; critical { for a in auds { v = auds[a].mode; } } v }
+fn audio_rate() -> u32 { let mut v: u32 = 0; critical { for a in auds { v = auds[a].rate; } } v }
+fn audio_ok() -> bool { let mut v = false; critical { for a in auds { v = auds[a].ok; } } v }
+fn audio_playing() -> bool { let mut v = false; critical { for a in auds { v = auds[a].playing; } } v }
+
+fn audio_post(kind: u32, term: Option<Id<terms>>, a: u64, b: u64) -> bool {
+    if cpu_count() < 2 {
+        if let Some(t) = term { term_puts(t, "audio: audio runs on core 1 (this machine started one core)\n"); }
+        return false;
+    }
+    aq.send(own AudioReq { kind: kind, term: term, a: a, b: b });
+    true
+}
+
+fn audio_set_mode(m: u32) {
+    critical { for a in auds { auds[a].mode = m; } }
+    audio_post(AREQ_CONFIG, None, 0, 0);
+    dirty_taskbar();
+}
+
+fn audio_set_rate(r: u32) {
+    critical { for a in auds { auds[a].rate = r; } }
+    audio_post(AREQ_CONFIG, None, 0, 0);
+}
+
+fn audio_summary(t: &mut Txt) {
+    let mut ok = false;
+    let mut found = false;
+    let mut devid: u32 = 0;
+    critical {
+        for s in auds {
+            ok = auds[s].ok;
+            found = auds[s].found;
+            devid = auds[s].devid;
+        }
+    }
+    if !ok {
+        if devid == 0 { tput(t, "no HD Audio controller"); } else if !found { tput(t, "HD Audio: no analog output path"); } else { tput(t, "HD Audio: not running"); }
+        return;
+    }
+    audio_line(t);
+    critical {
+        for s in auds {
+            tput(t, if auds[s].playing { ", playing" } else { ", idle" });
+            if auds[s].underruns > 0 {
+                tput(t, ", underruns ");
+                tnum(t, auds[s].underruns as u64);
+            }
+        }
+    }
+}
+
+fn pin_dev_name(d: u32) -> Str {
+    if d == 0 { "line out" } else if d == 1 { "speaker" } else if d == 2 { "headphones" } else if d == 4 { "S/PDIF out" } else { "output" }
+}
+
+fn audio_command(t: Id<terms>, line: &[u8; 160], a: &Args) {
+    if arg_is(line, a, 0, "tone") || arg_is(line, a, 0, "beep") {
+        audio_post(AREQ_TONE, Some(t), arg_num(line, a, 1, 1000), arg_num(line, a, 2, if arg_is(line, a, 0, "beep") { 1 } else { 2 }));
+        return;
+    }
+    if a.n < 2 || arg_is(line, a, 1, "status") || arg_is(line, a, 1, "info") {
+        let mut o = tnew();
+        let mut o2 = tnew();
+        let mut o3 = tnew();
+        critical {
+            for s in auds {
+                if auds[s].devid == 0 {
+                    tput(&mut o, "audio: no HD Audio controller (QEMU: -device intel-hda -device hda-output)");
+                } else {
+                    tput(&mut o, "controller ");
+                    thex(&mut o, auds[s].devid as u64, 8);
+                    if auds[s].found {
+                        tput(&mut o, "  codec ");
+                        tnum(&mut o, auds[s].cad as u64);
+                        tput(&mut o, " (");
+                        thex(&mut o, auds[s].vendor as u64, 8);
+                        tput(&mut o, ")  pin ");
+                        tnum(&mut o, auds[s].pin as u64);
+                        tput(&mut o, " ");
+                        tput(&mut o, pin_dev_name(auds[s].pin_dev));
+                        tput(&mut o, " <- DAC ");
+                        tnum(&mut o, auds[s].dac as u64);
+                        tput(&mut o2, "codec rates:");
+                        let names: [u32; 9] = [16000, 22050, 32000, 44100, 48000, 88200, 96000, 176400, 192000];
+                        let bitsn: [u32; 9] = [2, 3, 4, 5, 6, 7, 8, 9, 10];
+                        for k in 0..9 {
+                            if (auds[s].rates & (1 << bitsn[k])) != 0 {
+                                tbyte(&mut o2, 32);
+                                tnum(&mut o2, names[k] as u64);
+                            }
+                        }
+                        tput(&mut o2, "   depths:");
+                        let dn: [u32; 4] = [16, 20, 24, 32];
+                        for k in 0..4 {
+                            if (auds[s].sizes & (2 << k)) != 0 {
+                                tbyte(&mut o2, 32);
+                                tnum(&mut o2, dn[k] as u64);
+                            }
+                        }
+                    } else {
+                        tput(&mut o, "  (no analog output path)");
+                    }
+                    tput(&mut o3, "now: ");
+                }
+            }
+        }
+        term_line(t, &o);
+        if o2.n > 0 { term_line(t, &o2); }
+        if o3.n > 0 {
+            audio_summary(&mut o3);
+            critical {
+                for s in auds {
+                    tput(&mut o3, ";  frames ");
+                    tnum(&mut o3, auds[s].frames);
+                    if auds[s].mode == 1 {
+                        tput(&mut o3, ";  volume ");
+                        tnum(&mut o3, auds[s].volume as u64);
+                    } else {
+                        tput(&mut o3, ";  volume fixed (bit-perfect)");
+                    }
+                }
+            }
+            term_line(t, &o3);
+        }
+        return;
+    }
+    if arg_is(line, a, 1, "tone") {
+        audio_post(AREQ_TONE, Some(t), arg_num(line, a, 2, 1000), arg_num(line, a, 3, 2));
+        return;
+    }
+    if arg_is(line, a, 1, "test") { audio_post(AREQ_TEST, Some(t), arg_num(line, a, 2, 1), 0); return; }
+    if arg_is(line, a, 1, "3d") || arg_is(line, a, 1, "demo") { audio_post(AREQ_DEMO3D, Some(t), arg_num(line, a, 2, 8), 0); return; }
+    if arg_is(line, a, 1, "chime") { audio_post(AREQ_CHIME, Some(t), 0, 0); return; }
+    if arg_is(line, a, 1, "stop") { audio_post(AREQ_STOP, Some(t), 0, 0); return; }
+    if arg_is(line, a, 1, "mode") {
+        if arg_is(line, a, 2, "bitperfect") || arg_is(line, a, 2, "bp") {
+            critical { for s in auds { auds[s].mode = 0; } }
+        } else if arg_is(line, a, 2, "3d") {
+            critical { for s in auds { auds[s].mode = 1; } }
+        } else {
+            term_puts(t, "audio: usage: audio mode bitperfect | audio mode 3d\n");
+            return;
+        }
+        audio_post(AREQ_CONFIG, Some(t), 0, 0);
+        dirty_taskbar();
+        return;
+    }
+    if arg_is(line, a, 1, "rate") {
+        let r = arg_num(line, a, 2, 0) as u32;
+        if rate_bit(r) >= 31 { term_puts(t, "audio: rates: 16000 22050 32000 44100 48000 88200 96000 176400 192000\n"); return; }
+        critical { for s in auds { auds[s].rate = r; } }
+        audio_post(AREQ_CONFIG, Some(t), 0, 0);
+        return;
+    }
+    if arg_is(line, a, 1, "bits") || arg_is(line, a, 1, "depth") {
+        let b = arg_num(line, a, 2, 0) as u32;
+        if bits_bit(b) >= 31 { term_puts(t, "audio: depths: 16 20 24 32\n"); return; }
+        critical { for s in auds { auds[s].bits = b; } }
+        audio_post(AREQ_CONFIG, Some(t), 0, 0);
+        return;
+    }
+    if arg_is(line, a, 1, "volume") || arg_is(line, a, 1, "vol") {
+        let v = min(arg_num(line, a, 2, 70), 100) as u32;
+        critical { for s in auds { auds[s].volume = v; } }
+        audio_post(AREQ_CONFIG, Some(t), 0, 0);
+        return;
+    }
+    term_puts(t, "audio: audio [status] | tone [hz] [s] | test [s] | 3d [s] | chime | stop | mode bitperfect|3d | rate N | bits N | volume 0-100\n");
+}

@@ -1,0 +1,376 @@
+// ───────────── 00_main.fsc — Chrox 1.0: the kernel (Fascon 1.0) ─────────────
+// SPDX-License-Identifier: Apache-2.0
+//
+// Chrox 1.0 は Fascon 1.0 で書いた x86_64 PC 用 OS のカーネルです。tools/build_iso.py がこのフォルダの *.fsc を 1 つの
+// コンパイル単位にまとめ（Fascon の 2 パス解析で宣言の順序は自由）、BSP bsp/pc-x86_64-limine とリンクして Limine で
+// 起動する ISO を作ります。既存の例を土台にしています:
+//   examples/gui_desktop.fsc・gui_dual.fsc   画面・ウィンドウ・own のツリー・port_io のキー入力
+//   examples/smp_kernel.fsc                 spawn_on・shared arena・chan によるコアの役割分担
+//   examples/kernel_net.fsc                 #[wire(be)] のヘッダ・dma のリング・信頼しない長さの扱い（ここでは e1000）
+//   examples/kernel_storage.fsc             dma と #[wire(le)] の記述子（ここでは NVMe）
+//   examples/kernel_preempt.fsc・kernel_user.fsc・kernel_core.fsc   割り込み・critical・世代タグの Id
+//
+// Chrox 1.0 is the kernel of an x86_64 PC operating system written in Fascon 1.0. tools/build_iso.py joins the *.fsc
+// files of this folder into one compilation unit (declaration order is free thanks to the two-pass analysis), links it
+// with the BSP bsp/pc-x86_64-limine and makes an ISO that boots with Limine. It extends the existing examples listed above.
+//
+// コアの役割 / core roles
+//   core 0   画面（ダーティ矩形）・キーボード・マウス・IME / screen (dirty rectangles), keyboard, mouse, IME
+//   core 1   音声（HD Audio、f64 の DSP と TPDF ディザ。ほかの仕事を混ぜない） / audio (HD Audio, f64 DSP + TPDF dither)
+//   core 2   ネットワーク（e1000 / e1000e、NIC の入口のステートフル・ファイアウォール） / network (stateful firewall at the NIC)
+//   core 3+  並列計算（P コアを優先） / parallel compute (performance cores first)
+//
+// 規則: ライフタイム注釈・unsafe・生ポインタ・Box / Rc は使わない。コアをまたぐ状態は shared arena（critical の中）と
+// chan だけ。外から来た値（パケット・記述子・スキャンコード・ACPI の表）は、窓・ビュー・止まらない算術を通してから使う。
+// Rules: no lifetime annotations, unsafe, raw pointers, Box or Rc. State shared between cores is only in shared arenas
+// (inside critical) and channels. Values from outside go through windows, views and non-stopping arithmetic first.
+
+// ───── BSP（bsp/pc-x86_64-limine/chrox_services.c）の C の関数: 整数だけが境界を渡る（F3601） ─────
+// ───── C functions of the BSP: only integers cross the boundary (F3601) ─────
+extern "C" fn chrox_present(x: i32, y: i32, w: i32, h: i32);
+extern "C" fn chrox_console_release();
+extern "C" fn chrox_asset_len(base: u64) -> u64;
+extern "C" fn chrox_pci_count() -> u32;
+extern "C" fn chrox_pci_id(i: u32) -> u32;
+extern "C" fn chrox_pci_class(i: u32) -> u32;
+extern "C" fn chrox_pci_bdf(i: u32) -> u32;
+extern "C" fn chrox_pci_bar(i: u32, b: u32) -> u64;
+extern "C" fn chrox_pci_bar_size(i: u32, b: u32) -> u64;
+extern "C" fn chrox_pci_find(cls: u32, sub: u32, prog: u32, nth: u32) -> u32;
+extern "C" fn chrox_pci_find_id(vendor: u32, device: u32, nth: u32) -> u32;
+extern "C" fn chrox_pci_cfg_read(i: u32, off: u32) -> u32;
+extern "C" fn chrox_pci_cfg_write(i: u32, off: u32, v: u32);
+extern "C" fn chrox_pci_enable(i: u32) -> u32;
+extern "C" fn chrox_pci_msi(i: u32, irq: u32, core: u32) -> u32;
+extern "C" fn chrox_cpu_feature(f: u32) -> u32;
+extern "C" fn chrox_cpu_brand_byte(i: u32) -> u32;
+extern "C" fn chrox_cpu_listed_count() -> u32;
+extern "C" fn chrox_core_kind_of(c: u32) -> u32;
+extern "C" fn chrox_mem_usable() -> u64;
+extern "C" fn chrox_rtc(field: u32) -> u32;
+extern "C" fn chrox_random64() -> u64;
+extern "C" fn chrox_rng_ok() -> u32;
+extern "C" fn chrox_klog_len() -> u64;
+extern "C" fn chrox_klog_byte(i: u64) -> u32;
+extern "C" fn chrox_flag(f: u32) -> u32;
+extern "C" fn chrox_poweroff();
+extern "C" fn chrox_reboot();
+extern "C" fn chrox_fb_real_w() -> u32;
+extern "C" fn chrox_fb_real_h() -> u32;
+extern "C" fn chrox_fb_scale() -> u32;
+extern "C" fn chrox_irq_count(irq: u32) -> u64;
+
+mmio asset_cacert: [u8; 0x40_0000] at 0xffff_c010_0000_0000;
+const CACERT_BASE: u64 = 0xffff_c010_0000_0000;
+
+fn ms(n: u64) -> u64 { timer_freq() / 1000 * n }
+
+// コアごとの周期タイマー（LAPIC タイマー = irq 27）。ハンドラが次の刻みを張り直すので、wait_irq はいつも次の刻みか
+// 装置の割り込みで起きる（張った直後に切れても取りこぼさない）。周期: 画面 10 ms、音声 2 ms、ネットワーク 1 ms、計算 5 ms
+// per-core periodic tick (the LAPIC timer = irq 27). The handler re-arms the next tick, so wait_irq always wakes at the next
+// tick or at a device interrupt (an expiry right after arming is never lost). Periods: screen 10 ms, audio 2 ms,
+// network 1 ms, compute 5 ms
+irq tick at 27 {
+    timer_arm(tick_period(cpu_this()));
+}
+
+fn tick_period(c: u32) -> u64 {
+    if c == 0 { ms(10) } else if c == 1 { ms(2) } else if c == 2 { ms(1) } else { ms(5) }
+}
+
+// このコアを次の刻み（か装置の割り込み）まで眠らせる / sleep this core until its next tick (or a device interrupt)
+fn sleep_tick() {
+    wait_irq();
+}
+
+fn tick_start() {
+    timer_arm(tick_period(cpu_this()));
+    irq_open();
+}
+
+fn main() {
+    print_str("[chrox] Chrox 1.0 kernel (Fascon 1.0) starting");
+    gfx_init();
+    ui_init();
+    ime_init();
+    let jis = true;
+    input_init(jis);
+    stats_init();
+    audio_state_init();
+    net_state_init();
+    hpc_state_init();
+    disk_state_init();
+    browser_init();
+    // 起動時の自己試験（コマンド行 chrox.selftest=1）は画面より先に結果を出す / the boot self-test runs first
+    let selftest = chrox_flag(0) != 0;
+    // コアの役割 / core roles
+    let n = cpu_count();
+    put_str("[chrox] cores online: ");
+    print_int(n);
+    if n >= 2 { spawn_on(1, core_audio, 1); }
+    if n >= 3 { spawn_on(2, core_net, 2); }
+    let mut c: u32 = 3;
+    while c < n {
+        spawn_on(c, core_hpc, c as u64);
+        c += 1;
+    }
+    // 最初の画面 / the first screen
+    if chrox_flag(2) != 0 {
+        open_app(APP_INSTALL);
+    } else {
+        open_app(APP_MON);
+        open_app(APP_TERM);
+    }
+    dirty_all();
+    render_dirty();
+    chrox_console_release();
+    dirty_all();
+    render_dirty();
+    print_str("CHROX-DESKTOP-READY");
+    tick_start();
+    if selftest {
+        if let Some(t) = open_app(APP_TERM) {
+            let mut tid: Option<Id<terms>> = None;
+            if let Some(w) = wins.get(t) { tid = w.term; }
+            if let Some(tt) = tid { selftest_run(tt); }
+        }
+    }
+    ui_loop();
+}
+
+// コア 0 のループ: 入力 → 他のコアからの答え → 時計など → 描き直し → 眠る
+// the loop of core 0: input → answers from other cores → clock etc. → redraw → sleep
+fn ui_loop() {
+    let f = timer_freq();
+    let mut last = timer_now();
+    let mut sec = timer_now();
+    loop {
+        let t0 = timer_now();
+        let ev = input_poll();
+        let msgs = net_drain() + hpc_drain() + audio_drain();
+        if t0 - last >= f / 2 {
+            last = t0;
+            tray_tick();
+            dirty_app(APP_MON);
+            dirty_app(APP_NET);
+            toast_expired();
+        }
+        if t0 - sec >= f {
+            sec = t0;
+            for u in ui {
+                ui[u].fps = ui[u].fcount;
+                ui[u].fcount = 0;
+            }
+        }
+        render_dirty();
+        let t1 = timer_now();
+        sleep_tick();
+        let t2 = timer_now();
+        stat_add(0, t1 - t0, t2 - t0, ev as u64);
+    }
+}
+
+// ───── タスクバーの右端（IME・ネットワーク・音声・時計） / the right end of the taskbar ─────
+fn tray_draw(y: i32) {
+    let x0 = SCREEN_W - 330;
+    // IME / IME
+    round_rect(x0, y + 8, 28, 24, 6, if ime_is_on() { C_ACCENT } else { 0x00202c44 });
+    text(x0 + (if ime_is_on() { 6 } else { 10 }), y + 12, if ime_is_on() { "あ" } else { "A" }, C_WHITE);
+    // ネットワーク / network
+    let up = net_ip() != 0;
+    round_rect(x0 + 36, y + 8, 66, 24, 6, 0x00202c44);
+    round_rect(x0 + 42, y + 15, 10, 10, 5, if up { C_OK } else { if net_has_nic() { C_WARN } else { 0x00606878 } });
+    text(x0 + 56, y + 12, if fw_enabled() { "FW" } else { "fw" }, if fw_enabled() { C_WHITE } else { C_WARN });
+    // 音声 / audio
+    round_rect(x0 + 110, y + 8, 62, 24, 6, 0x00202c44);
+    text(x0 + 116, y + 12, if audio_mode() == 1 { "3D" } else { "BP" }, if audio_ok() { C_WHITE } else { 0x00606878 });
+    text(x0 + 140, y + 12, if audio_playing() { "))" } else { "  " }, C_OK);
+    // 時計 / clock
+    let mut t = tnew();
+    tnum2(&mut t, chrox_rtc(2) as u64);
+    tbyte(&mut t, 58);
+    tnum2(&mut t, chrox_rtc(1) as u64);
+    draw_txt(SCREEN_W - 140, y + 4, &t, C_WHITE);
+    let mut d = tnew();
+    tnum(&mut d, chrox_rtc(5) as u64);
+    tbyte(&mut d, 47);
+    tnum2(&mut d, chrox_rtc(4) as u64);
+    tbyte(&mut d, 47);
+    tnum2(&mut d, chrox_rtc(3) as u64);
+    draw_txt(SCREEN_W - 140, y + 21, &d, 0x00a0acc0);
+}
+
+fn tray_click(mx: i32) {
+    let x0 = SCREEN_W - 330;
+    if mx >= x0 && mx < x0 + 28 { ime_toggle(); return; }
+    if mx >= x0 + 36 && mx < x0 + 102 { open_app(APP_NET); return; }
+    if mx >= x0 + 110 && mx < x0 + 172 { open_app(APP_SET); return; }
+    if mx >= SCREEN_W - 150 { open_app(APP_MON); }
+}
+
+// 分が変わったら時計を描き直す / redraw the clock when the minute changes
+fn tray_tick() {
+    let m = chrox_rtc(1);
+    let mut changed = false;
+    for u in ui {
+        if ui[u].clock_min != m {
+            ui[u].clock_min = m;
+            changed = true;
+        }
+    }
+    if changed { dirty(SCREEN_W - 340, SCREEN_H - TASKBAR_H, 340, TASKBAR_H); }
+    dirty(SCREEN_W - 340, SCREEN_H - TASKBAR_H, 200, TASKBAR_H);
+}
+
+// ───── 自己試験（コマンド selftest、または起動時の chrox.selftest=1） / the self-test ─────
+fn selftest_run(t: Id<terms>) {
+    term_puts(t, "selftest: arenas, generation tags, IME, cores ...\n");
+    let mut ok: u32 = 0;
+    let mut bad: u32 = 0;
+    // 1. 世代タグ: 閉じたウィンドウの古い Id は None / generation tags: the stale Id of a closed window is None
+    match wins.alloc(Win { app: APP_ABOUT, x: -2000, y: 0, w: 10, h: 10, z: 0, minimized: true, term: None, edit: None }) {
+        Some(w) => {
+            wins.free(w);
+            if let Some(_stale) = wins.get(w) { bad += 1; } else { ok += 1; }
+        }
+        None => bad += 1,
+    }
+    // 2. かな漢字変換: にほんご → 日本語（辞書がある時だけ） / kana-kanji conversion when the dictionary exists
+    if chrox_asset_len(DICT_BASE) > 0 {
+        ime_set(true);
+        let keys: [u8; 7] = [110, 105, 104, 111, 110, 103, 111];
+        for i in 0..7 { ime_key(K_CHAR, keys[i] as u32, 0); }
+        ime_convert();
+        let mut cand = tnew();
+        ime_current(&mut cand);
+        // 日本語 = E6 97 A5 E6 9C AC E8 AA 9E
+        if cand.n == 9 && cand.b[0] == 0xe6 && cand.b[3] == 0xe6 && cand.b[6] == 0xe8 { ok += 1; } else { bad += 1; }
+        for i in imes {
+            imes[i].klen = 0;
+            imes[i].rlen = 0;
+            imes[i].conv = false;
+        }
+        ime_set(false);
+        let mut m = tnew();
+        tput(&mut m, "  IME: にほんご -> ");
+        for i in 0..cand.n { tbyte(&mut m, cand.b[i as usize]); }
+        term_line(t, &m);
+    }
+    // 3. コア: 全コアが統計を書いた / every core has written statistics
+    let mut live: u32 = 0;
+    critical {
+        for id in cores {
+            if cores[id].loops > 0 { live += 1; }
+        }
+    }
+    let mut m3 = tnew();
+    tput(&mut m3, "  cores reporting: ");
+    tnum(&mut m3, live as u64);
+    tput(&mut m3, " of ");
+    tnum(&mut m3, cpu_count() as u64);
+    term_line(t, &m3);
+    if live >= 1 { ok += 1; } else { bad += 1; }
+    // 4. RAM ファイル / RAM files
+    let nm: [u8; 8] = [115, 101, 108, 102, 46, 116, 120, 116];
+    let body: [u8; 2] = [79, 75];
+    if files_save(&nm, 8, &body, 2) {
+        if let Some(f) = files_find(&nm, 8) {
+            files.free(f);
+            ok += 1;
+        } else {
+            bad += 1;
+        }
+    } else {
+        bad += 1;
+    }
+    // 5〜12. ドライバの計算部分（機器なしで確かめられるもの） / the computational parts of the drivers (no hardware needed)
+    selftest_more(t, &mut ok, &mut bad);
+    let mut r = tnew();
+    tput(&mut r, "selftest: ");
+    tnum(&mut r, ok as u64);
+    tput(&mut r, " passed, ");
+    tnum(&mut r, bad as u64);
+    tput(&mut r, " failed");
+    term_line(t, &r);
+    put_str("CHROX-SELFTEST passed=");
+    put_int(ok);
+    put_str(" failed=");
+    print_int(bad);
+}
+
+fn st_check(t: Id<terms>, cond: bool, name: Str, ok: &mut u32, bad: &mut u32) {
+    let mut m = tnew();
+    tput(&mut m, if cond { "  ok    " } else { "  FAIL  " });
+    tput(&mut m, name);
+    term_line(t, &m);
+    if cond { *ok += 1; } else { *bad += 1; }
+}
+
+fn selftest_more(t: Id<terms>, ok: &mut u32, bad: &mut u32) {
+    // CRC32（GPT の検査に使う） / CRC32 (used to check GPTs)
+    let v: [u8; 9] = [49, 50, 51, 52, 53, 54, 55, 56, 57];
+    st_check(t, crc32(&v, 0, 9) == 0xcbf4_3926, "CRC32 of 123456789 = cbf43926", ok, bad);
+    // f64 の sin / cos（3D 音声と方位） / f64 sin and cos (3D audio)
+    let s30 = sin_f64(PI / 6.0) - 0.5;
+    let c60 = cos_f64(PI / 3.0) - 0.5;
+    st_check(t, s30 < 0.000000000001 && s30 > -0.000000000001 && c60 < 0.000000000001 && c60 > -0.000000000001, "sin(30 deg) = cos(60 deg) = 0.5 (f64)", ok, bad);
+    // TPDF ディザつきの丸めは ±1 LSB、満点を超えれば切る / TPDF rounding stays within 1 LSB and clips past full scale
+    let mut rng: u64 = 12345;
+    let mut within = true;
+    for _k in 0..64 {
+        let q = quantize(0.5, 16, &mut rng);
+        if q < 16383 || q > 16385 { within = false; }
+    }
+    st_check(t, within && quantize(2.0, 16, &mut rng) == 32767 && quantize(-2.0, 16, &mut rng) == -32768, "TPDF dither: within 1 LSB, clipped at full scale", ok, bad);
+    // HDA の形式の語 / HDA stream format words
+    st_check(t, fmt_word(48000, 16) == 0x0011 && fmt_word(44100, 24) == 0x4031 && fmt_word(192000, 32) == 0x1841 && fmt_word(12345, 16) == 0,
+             "HD Audio format words (48k/16, 44.1k/24, 192k/32, refusal)", ok, bad);
+    // IPv4 の検査和（RFC 1071 の例のヘッダ） / IPv4 checksum (an example header)
+    let mut h: [u8; 2048] = [0; 2048];
+    let hdr: [u8; 20] = [0x45, 0, 0, 0x73, 0, 0, 0x40, 0, 0x40, 0x11, 0xb8, 0x61, 0xc0, 0xa8, 0, 1, 0xc0, 0xa8, 0, 0xc7];
+    for k in 0..20 { h[k] = hdr[k]; }
+    st_check(t, csum_fold(csum_add(0, &h, 0, 20)) == 0, "IPv4 header checksum verifies", ok, bad);
+    // ファイアウォール: 壊れた IPv4 と自分宛てでないものは捨て、ARP は通す / firewall: malformed or foreign IPv4 dropped, ARP passed
+    let mut f: [u8; 2048] = [0; 2048];
+    f[12] = 0x08;
+    f[13] = 0x06;
+    let me: u32 = 0x0a00_020f;
+    let arp_ok = fw_sanity(&f, 60, me) == 0;
+    f[13] = 0x00;
+    for k in 0..20 { f[14 + k] = hdr[k]; }
+    f[14 + 11] = 0x62;
+    let bad_csum = fw_sanity(&f, 60 + 100, me) == 2;
+    f[14 + 11] = 0x61;
+    let foreign = fw_sanity(&f, 60 + 100, me) == 3;
+    st_check(t, arp_ok && bad_csum && foreign, "firewall: ARP passes, bad checksum and foreign destination dropped", ok, bad);
+    // GPT の GUID の文字の形 / GPT GUID text form
+    for c in confs {
+        confs[c].n = 0;
+        confs[c].b = [0; 4096];
+    }
+    cguid(T_ESP_LO, T_ESP_HI);
+    let want: Str = "c12a7328-f81f-11d2-ba4b-00a0c93ec93b";
+    let mut same = true;
+    for c in confs {
+        if confs[c].n != 36 { same = false; }
+        for k in 0..36 {
+            if confs[c].b[k] != want.byte(k) { same = false; }
+        }
+    }
+    st_check(t, same, "GPT GUID text: c12a7328-f81f-11d2-ba4b-00a0c93ec93b", ok, bad);
+    // HTML: 文字参照、スクリプトは実行せず数える、リンク / HTML: entities, scripts counted (never run), links
+    if tabs.len() < 8 {
+        let mut st_ok = false;
+        if let Some(tb) = tabs.alloc(Tab { url: [0; 128], ulen: 0, prev: [0; 128], plen: 0, title: [0; 96], tlen: 0,
+                                           raw: [0; 16384], rlen: 0, text: [0; 12288], xlen: 0, links: [0; 2560], nlinks: 0,
+                                           state: 0, status: 0, js: false, scripts: 0, scroll: 0, note: [0; 120], nlen: 0, cut: false }) {
+            raw_put(tb, "HTTP/1.0 200 OK\r\n\r\n<p>a&amp;b &#x41;</p><script>alert(1)</script><a href=\"/x\">y</a>");
+            render_page(tb);
+            if let Some(v) = tabs.get(tb) {
+                st_ok = v.status == 200 && v.scripts == 1 && v.nlinks == 1 && v.xlen >= 5 && v.text[0] == 97 && v.text[1] == 38 && v.text[2] == 98 && v.text[4] == 65;
+            }
+            tabs.free(tb);
+        }
+        st_check(t, st_ok, "HTML: &amp; and &#x41; decoded, 1 script counted and not run, 1 link", ok, bad);
+    }
+}

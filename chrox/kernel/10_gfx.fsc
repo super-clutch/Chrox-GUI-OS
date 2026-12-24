@@ -1,0 +1,424 @@
+// ───────────── 10_gfx.fsc — Chrox 1.0: drawing (clip rectangle, text with the CHXF glyph atlas, numbers) ─────────────
+// SPDX-License-Identifier: Apache-2.0
+//
+// 画面は固定番地リージョン fb（BSP が RAM の影で裏打ちし、chrox_present がダーティ矩形だけを本物のフレームバッファへ
+// AVX2 / AVX-512 で写す）。描画はすべて「いまのクリップ矩形」の中だけに効くので、1 つの矩形を描き直すときは
+// その矩形をクリップにして全体の描画手順を通すだけでよい（重い合成レイヤーは作らない）。
+// The screen is the fixed-address region fb (backed by a RAM shadow in the BSP; chrox_present copies only dirty
+// rectangles to the real framebuffer with AVX2 / AVX-512). Every drawing call only touches the current clip rectangle,
+// so redrawing a rectangle means running the whole scene with that rectangle as the clip (no compositing layers).
+// This file is derived from the drawing parts of examples/gui_dual.fsc and examples/gui_desktop.fsc.
+
+#[framebuffer]
+mmio fb: [[u32; 1280]; 800] at 0xffff_c000_0000_0000;
+
+// グリフのアトラス（CHXF、Noto Sans Mono CJK JP から作る。SIL OFL 1.1）。無ければ 0 が読めるので組み込みの 8x8 で描く
+// the glyph atlas (CHXF, made from Noto Sans Mono CJK JP, SIL OFL 1.1); when it is missing it reads as zeros and the
+// built-in 8x8 font is used
+mmio asset_font: [u8; 0x40_0000] at 0xffff_c008_0000_0000;
+const FONT_BASE: u64 = 0xffff_c008_0000_0000;
+
+const SCREEN_W: i32 = 1280;
+const SCREEN_H: i32 = 800;
+
+struct Rect { x: i32, y: i32, w: i32, h: i32 }
+
+// 描画の状態（クリップ・アトラスの有無）。コア 0 の画面のルートだけが触る
+// drawing state (clip, whether the atlas is present); only the screen route of core 0 touches it
+struct Gfx { cx0: i32, cy0: i32, cx1: i32, cy1: i32, atlas: bool, glyphs: u32, idx_off: u64, wid_off: u64, dat_off: u64 }
+shared arena gfx: Gfx[1];
+
+fn gfx_init() {
+    let have = chrox_asset_len(FONT_BASE) > 64 && asset_font[0] == 67 && asset_font[1] == 72 && asset_font[2] == 88 && asset_font[3] == 70;
+    let n = rd32(8);
+    let io = rd32(12) as u64;
+    let wo = rd32(16) as u64;
+    let dofs = rd32(20) as u64;
+    gfx.alloc(Gfx { cx0: 0, cy0: 0, cx1: SCREEN_W, cy1: SCREEN_H, atlas: have, glyphs: n, idx_off: io, wid_off: wo, dat_off: dofs });
+}
+
+fn rd32(off: u64) -> u32 {
+    (asset_font[off] as u32) | ((asset_font[off + 1] as u32) << 8) | ((asset_font[off + 2] as u32) << 16) | ((asset_font[off + 3] as u32) << 24)
+}
+
+fn has_atlas() -> bool {
+    let mut a = false;
+    for g in gfx { a = gfx[g].atlas; }
+    a
+}
+
+fn set_clip(r: &Rect) {
+    for g in gfx {
+        gfx[g].cx0 = max(r.x, 0);
+        gfx[g].cy0 = max(r.y, 0);
+        gfx[g].cx1 = min(r.x + r.w, SCREEN_W);
+        gfx[g].cy1 = min(r.y + r.h, SCREEN_H);
+    }
+}
+
+// 今のクリップと r の重なりへ狭め、元のクリップを返す / narrow the clip to its overlap with r; returns the old clip
+fn clip_push(r: &Rect) -> Rect {
+    let mut old = Rect { x: 0, y: 0, w: 0, h: 0 };
+    for g in gfx {
+        old = Rect { x: gfx[g].cx0, y: gfx[g].cy0, w: gfx[g].cx1 - gfx[g].cx0, h: gfx[g].cy1 - gfx[g].cy0 };
+        gfx[g].cx0 = max(gfx[g].cx0, r.x);
+        gfx[g].cy0 = max(gfx[g].cy0, r.y);
+        gfx[g].cx1 = max(gfx[g].cx0, min(gfx[g].cx1, r.x + r.w));
+        gfx[g].cy1 = max(gfx[g].cy0, min(gfx[g].cy1, r.y + r.h));
+    }
+    old
+}
+
+fn clip_pop(old: &Rect) {
+    for g in gfx {
+        gfx[g].cx0 = old.x;
+        gfx[g].cy0 = old.y;
+        gfx[g].cx1 = old.x + old.w;
+        gfx[g].cy1 = old.y + old.h;
+    }
+}
+
+fn clip_all() {
+    let r = Rect { x: 0, y: 0, w: SCREEN_W, h: SCREEN_H };
+    set_clip(&r);
+}
+
+// クリップの中だけを塗る / fill, clipped
+fn fill(x: i32, y: i32, w: i32, h: i32, c: u32) {
+    let mut x0 = x;
+    let mut y0 = y;
+    let mut x1 = x + w;
+    let mut y1 = y + h;
+    for g in gfx {
+        x0 = max(x0, gfx[g].cx0);
+        y0 = max(y0, gfx[g].cy0);
+        x1 = min(x1, gfx[g].cx1);
+        y1 = min(y1, gfx[g].cy1);
+    }
+    if x1 > x0 && y1 > y0 {
+        fb.fill_rect(x0, y0, x1 - x0, y1 - y0, c);
+    }
+}
+
+fn in_clip(x: i32, y: i32) -> bool {
+    let mut ok = false;
+    for g in gfx {
+        ok = x >= gfx[g].cx0 && x < gfx[g].cx1 && y >= gfx[g].cy0 && y < gfx[g].cy1;
+    }
+    ok
+}
+
+fn clip_hits(x: i32, y: i32, w: i32, h: i32) -> bool {
+    let mut ok = false;
+    for g in gfx {
+        ok = x < gfx[g].cx1 && x + w > gfx[g].cx0 && y < gfx[g].cy1 && y + h > gfx[g].cy0;
+    }
+    ok
+}
+
+fn plot(x: i32, y: i32, c: u32) {
+    if in_clip(x, y) {
+        fb[y as usize][x as usize] = c;
+    }
+}
+
+fn rgb(r: u32, g: u32, b: u32) -> u32 {
+    ((r & 255) << 16) | ((g & 255) << 8) | (b & 255)
+}
+
+// a / 255 の重みで混ぜる / blend with weight a / 255
+fn mix(dst: u32, src: u32, a: u32) -> u32 {
+    let ia = 255 - a;
+    let r = (((src >> 16) & 255) * a + ((dst >> 16) & 255) * ia) / 255;
+    let g = (((src >> 8) & 255) * a + ((dst >> 8) & 255) * ia) / 255;
+    let b = ((src & 255) * a + (dst & 255) * ia) / 255;
+    (r << 16) | (g << 8) | b
+}
+
+fn blend(x: i32, y: i32, c: u32, a: u32) {
+    if a == 0 { return; }
+    if in_clip(x, y) {
+        let d = fb[y as usize][x as usize];
+        fb[y as usize][x as usize] = if a >= 255 { c } else { mix(d, c, a) };
+    }
+}
+
+// 角の丸い矩形（半径 r、端は混ぜて滑らかに） / a rounded rectangle (radius r, anti-aliased corners)
+fn round_rect(x: i32, y: i32, w: i32, h: i32, r: i32, c: u32) {
+    if w <= 0 || h <= 0 { return; }
+    if !clip_hits(x, y, w, h) { return; }
+    let rr = min(r, min(w / 2, h / 2));
+    fill(x + rr, y, w - 2 * rr, h, c);
+    fill(x, y + rr, rr, h - 2 * rr, c);
+    fill(x + w - rr, y + rr, rr, h - 2 * rr, c);
+    for dy in 0..rr {
+        for dx in 0..rr {
+            // 中心からの距離（4 倍の格子で数えた覆い率） / coverage measured on a 4x4 subgrid
+            let mut cov: i32 = 0;
+            for sy in 0..4 {
+                for sx in 0..4 {
+                    let px = (rr - dx) * 4 - sx * 1 - 2;
+                    let py = (rr - dy) * 4 - sy * 1 - 2;
+                    if px * px + py * py <= rr * rr * 16 { cov += 1; }
+                }
+            }
+            let a = (cov * 255 / 16) as u32;
+            blend(x + dx, y + dy, c, a);
+            blend(x + w - 1 - dx, y + dy, c, a);
+            blend(x + dx, y + h - 1 - dy, c, a);
+            blend(x + w - 1 - dx, y + h - 1 - dy, c, a);
+        }
+    }
+}
+
+fn frame_rect(x: i32, y: i32, w: i32, h: i32, c: u32) {
+    fill(x, y, w, 1, c);
+    fill(x, y + h - 1, w, 1, c);
+    fill(x, y, 1, h, c);
+    fill(x + w - 1, y, 1, h, c);
+}
+
+// 縦のグラデーション / a vertical gradient
+fn vgrad(x: i32, y: i32, w: i32, h: i32, top: u32, bot: u32) {
+    if h <= 0 { return; }
+    let mut y0 = y;
+    let mut y1 = y + h;
+    for g in gfx {
+        y0 = max(y0, gfx[g].cy0);
+        y1 = min(y1, gfx[g].cy1);
+    }
+    let mut yy = y0;
+    while yy < y1 {
+        let t = ((yy - y) * 255 / h) as u32;
+        fill(x, yy, w, 1, mix(top, bot, t));
+        yy += 1;
+    }
+}
+
+// ───── 文字 / text ─────
+// 文字列は UTF-8 のバイト列。Str（リテラル）と [u8; N] のバッファの両方から描ける
+// text is UTF-8; it can be drawn from Str literals and from [u8; N] buffers
+
+// 1 文字のグリフ番号と幅（アトラスが無ければ ASCII だけ、幅 8） / glyph number and width (no atlas: ASCII only, width 8)
+fn glyph_of(cp: u32) -> u32 {
+    if cp >= 65536 { return 0; }
+    let mut g: u32 = 0;
+    let mut have = false;
+    let mut io: u64 = 0;
+    for k in gfx { have = gfx[k].atlas; io = gfx[k].idx_off; }
+    if have {
+        let o = io + (cp as u64) * 2;
+        if o + 1 < 0x40_0000 {
+            g = (asset_font[o] as u32) | ((asset_font[o + 1] as u32) << 8);
+        }
+    }
+    g
+}
+
+fn char_w(cp: u32) -> i32 {
+    if cp < 128 { return 8; }
+    let g = glyph_of(cp);
+    if g == 0 { return if cp >= 0x2E80 { 16 } else { 8 }; }
+    let mut wo: u64 = 0;
+    for k in gfx { wo = gfx[k].wid_off; }
+    let o = wo + g as u64;
+    if o < 0x40_0000 { asset_font[o] as i32 } else { 8 }
+}
+
+// 1 文字を描く（左上が x, y、高さ 16）。戻り値 = 幅 / draw one character (top-left x, y; height 16); returns its width
+fn draw_char(x: i32, y: i32, cp: u32, c: u32) -> i32 {
+    let g = glyph_of(cp);
+    if g == 0 || !has_atlas() {
+        // 組み込みの 8x8（ASCII）を縦 2 倍で / the built-in 8x8 (ASCII), doubled vertically
+        if cp >= 32 && cp < 127 {
+            if clip_hits(x, y, 8, 16) {
+                let base = ((cp - 32) * 8) as usize;
+                for row in 0..8 {
+                    let bits = FONT8[base + row];
+                    for col in 0..8 {
+                        if (bits >> (7 - col)) & 1 == 1 {
+                            fill(x + col as i32, y + row as i32 * 2, 1, 2, c);
+                        }
+                    }
+                }
+            }
+            return 8;
+        }
+        let w = if cp >= 0x2E80 { 16 } else { 8 };
+        if cp > 32 { frame_rect(x + 1, y + 2, w - 2, 12, mix(c, 0, 128)); }
+        return w;
+    }
+    let w = char_w(cp);
+    if !clip_hits(x, y, w, 16) { return w; }
+    let mut dofs: u64 = 0;
+    for k in gfx { dofs = gfx[k].dat_off; }
+    let base = dofs + (g as u64) * 256;
+    if base + 256 > 0x40_0000 { return w; }
+    for row in 0..16 {
+        let py = y + row as i32;
+        for col in 0..w {
+            let a = asset_font[base + (row as u64) * 16 + col as u64] as u32;
+            if a != 0 { blend(x + col, py, c, a); }
+        }
+    }
+    w
+}
+
+// UTF-8 の 1 文字を読む: (コードポイント, バイト数) を cp と返り値で / decode one UTF-8 character at s[i]
+fn utf8_at(s: &[u8], i: u64, n: u64) -> u64 {
+    let b0 = s[i] as u64;
+    if b0 < 0x80 { return b0 | (1 << 32); }
+    if b0 >= 0xE0 && b0 < 0xF0 && i + 2 < n {
+        let cp = ((b0 & 15) << 12) | ((s[i + 1] as u64 & 63) << 6) | (s[i + 2] as u64 & 63);
+        return cp | (3 << 32);
+    }
+    if b0 >= 0xC0 && b0 < 0xE0 && i + 1 < n {
+        let cp = ((b0 & 31) << 6) | (s[i + 1] as u64 & 63);
+        return cp | (2 << 32);
+    }
+    if b0 >= 0xF0 && i + 3 < n { return 0xFFFD | (4 << 32); }
+    0xFFFD | (1 << 32)
+}
+
+// バイト列の [0, n) を描く。戻り値 = 描いた幅 / draw bytes [0, n); returns the width drawn
+fn draw_bytes(x: i32, y: i32, s: &[u8], n: u64, c: u32) -> i32 {
+    let mut cx = x;
+    let mut i: u64 = 0;
+    let lim = min(n, s.len());
+    while i < lim {
+        let d = utf8_at(s, i, lim);
+        let cp = (d & 0xffff_ffff) as u32;
+        let k = d >> 32;
+        cx += draw_char(cx, y, cp, c);
+        i += max(k, 1);
+    }
+    cx - x
+}
+
+fn bytes_width(s: &[u8], n: u64) -> i32 {
+    let mut w: i32 = 0;
+    let mut i: u64 = 0;
+    let lim = min(n, s.len());
+    while i < lim {
+        let d = utf8_at(s, i, lim);
+        w += char_w((d & 0xffff_ffff) as u32);
+        i += max(d >> 32, 1);
+    }
+    w
+}
+
+// Str（リテラル）を描く / draw a Str literal
+fn text(x: i32, y: i32, s: Str, c: u32) -> i32 {
+    let mut t = Txt { b: [0; 256], n: 0 };
+    tput(&mut t, s);
+    draw_bytes(x, y, &t.b, t.n as u64, c)
+}
+
+fn text_w(s: Str) -> i32 {
+    let mut t = Txt { b: [0; 256], n: 0 };
+    tput(&mut t, s);
+    bytes_width(&t.b, t.n as u64)
+}
+
+// ───── 小さな文字列バッファ（書式化の代わり） / a small text buffer (instead of formatting) ─────
+struct Txt { b: [u8; 256], n: u32 }
+
+fn tnew() -> Txt { Txt { b: [0; 256], n: 0 } }
+
+fn tput(t: &mut Txt, s: Str) {
+    for i in 0..s.len() {
+        if t.n < 256 {
+            t.b[t.n as usize] = s.byte(i);
+            t.n += 1;
+        }
+    }
+}
+
+fn tbyte(t: &mut Txt, v: u8) {
+    if t.n < 256 {
+        t.b[t.n as usize] = v;
+        t.n += 1;
+    }
+}
+
+fn tnum(t: &mut Txt, v: u64) {
+    let mut d: [u8; 20] = [0; 20];
+    let mut k: usize = 0;
+    let mut x = v;
+    loop {
+        d[k] = (x % 10) as u8;
+        k += 1;
+        x = x / 10;
+        if x == 0 || k == 20 { break; }
+    }
+    while k > 0 {
+        k -= 1;
+        tbyte(t, 48 + d[k]);
+    }
+}
+
+fn tnum_signed(t: &mut Txt, v: i64) {
+    if v < 0 {
+        tbyte(t, 45);
+        tnum(t, (0 - v) as u64);
+    } else {
+        tnum(t, v as u64);
+    }
+}
+
+// 小数 1 桁（v は 10 倍の値） / one decimal (v is ten times the value)
+fn tdec1(t: &mut Txt, v10: u64) {
+    tnum(t, v10 / 10);
+    tbyte(t, 46);
+    tnum(t, v10 % 10);
+}
+
+fn thex(t: &mut Txt, v: u64, digits: u32) {
+    let mut k = digits;
+    while k > 0 {
+        k -= 1;
+        let d = ((v >> (k * 4)) & 15) as u8;
+        tbyte(t, if d < 10 { 48 + d } else { 87 + d });
+    }
+}
+
+fn tpad(t: &mut Txt, upto: u32) {
+    while t.n < upto && t.n < 256 { tbyte(t, 32); }
+}
+
+// 2 桁（0 埋め） / two digits, zero padded
+fn tnum2(t: &mut Txt, v: u64) {
+    if v < 10 { tbyte(t, 48); }
+    tnum(t, v);
+}
+
+// 直列ポートのログへ 1 行 / one line to the serial log
+fn klog_txt(t: &Txt) {
+    if let Some(w) = t.b.window(0, min(t.n, 256) as u64) { put_bytes(w); }
+    print_str("");
+}
+
+fn draw_txt(x: i32, y: i32, t: &Txt, c: u32) -> i32 {
+    draw_bytes(x, y, &t.b, t.n as u64, c)
+}
+
+fn txt_w(t: &Txt) -> i32 {
+    bytes_width(&t.b, t.n as u64)
+}
+
+// ───── 色の決まり（Chrox のテーマ） / the Chrox theme ─────
+const C_BG_TOP: u32 = 0x00101a2e;
+const C_BG_BOT: u32 = 0x00243b6b;
+const C_TASKBAR: u32 = 0x000c111c;
+const C_PANEL: u32 = 0x00f4f6fa;
+const C_TITLE: u32 = 0x001c2638;
+const C_TITLE_IN: u32 = 0x003a4558;
+const C_ACCENT: u32 = 0x002d7ff9;
+const C_TEXT: u32 = 0x001e2430;
+const C_MUTED: u32 = 0x006b7588;
+const C_WHITE: u32 = 0x00ffffff;
+const C_OK: u32 = 0x0034c77b;
+const C_WARN: u32 = 0x00f5a623;
+const C_BAD: u32 = 0x00e5484d;
+const C_TERM_BG: u32 = 0x000d1117;
+const C_TERM_FG: u32 = 0x00d0d7e2;

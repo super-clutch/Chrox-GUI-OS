@@ -1,0 +1,27 @@
+// Chrox 1.0 boot smoke test: the BSP pc-x86_64-limine brings up the framebuffer, ACPI and the clock
+#[framebuffer]
+mmio fb: [[u32; 1280]; 800] at 0xffff_c000_0000_0000;
+extern "C" fn chrox_present(x: i32, y: i32, w: i32, h: i32);
+extern "C" fn chrox_console_release();
+extern "C" fn chrox_pci_count() -> u32;
+extern "C" fn chrox_cpu_feature(f: u32) -> u32;
+
+fn main() {
+    print_str("CHROX-SMOKE begin");
+    for y in 0..800 {
+        for x in 0..1280 {
+            fb[y][x] = ((y as u32 / 4) << 8) | (x as u32 / 6);
+        }
+    }
+    fb.fill_rect(100, 100, 400, 200, 0x00f0c040);
+    chrox_console_release();
+    chrox_present(0, 0, 1280, 800);
+    put_str("pci functions: ");
+    print_int(chrox_pci_count());
+    put_str("avx2: ");
+    print_int(chrox_cpu_feature(1));
+    put_str("timer freq: ");
+    print_int(timer_freq());
+    print_str("CHROX-SMOKE ok");
+    halt();
+}

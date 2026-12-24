@@ -1,0 +1,624 @@
+// ───────────── 40_term.fsc — Chrox 1.0: the terminal and its shell ─────────────
+// SPDX-License-Identifier: Apache-2.0
+//
+// 行の環状バッファ（UTF-8）。入力行は IME の確定文字も受け取る。ネットワーク・音声・並列計算のコマンドは、それぞれの
+// コアへチャネルで頼み、答えは画面のループが受け取ってこのターミナルへ書く（ターミナルの Id を添えて送る。閉じた
+// ターミナルの古い Id は None になるので、遅れて届いた答えはどこにも書かれない）。
+// A ring of UTF-8 lines. The input line also takes text committed by the IME. Network, audio and parallel-compute commands
+// are sent to their cores over channels; the screen loop receives the answers and writes them here (the terminal Id travels
+// with the request; the stale Id of a closed terminal reads as None, so late answers land nowhere).
+
+const TERM_LINES: u32 = 240;
+const TERM_LB: u32 = 192;
+const TERM_PX: i32 = 728;
+const LINE_H: i32 = 18;
+
+// 行と履歴は平らな配列（行 li の k バイト目 = lines[li * 192 + k]） / lines and history are flat arrays
+struct Term { lines: [u8; 46080], llen: [u8; 240], lw: [u16; 240], head: u32, count: u32,
+              input: [u8; 160], ilen: u32, scroll: u32, hist: [u8; 2560], hlen: [u8; 16], hcount: u32, hpos: u32,
+              num: u32, busy: bool }
+shared arena terms: Term[3];
+
+fn term_new() -> Option<Id<terms>> {
+    let n = terms.len() as u32 + 1;
+    match terms.alloc(Term { lines: [0; 46080], llen: [0; 240], lw: [0; 240], head: 0, count: 1,
+                             input: [0; 160], ilen: 0, scroll: 0, hist: [0; 2560], hlen: [0; 16], hcount: 0, hpos: 0,
+                             num: n, busy: false }) {
+        Some(t) => {
+            term_banner(t);
+            Some(t)
+        }
+        None => None,
+    }
+}
+
+fn term_title(t: Id<terms>, out: &mut Txt) {
+    if let Some(v) = terms.get(t) {
+        if v.num > 1 {
+            tput(out, " ");
+            tnum(out, v.num as u64);
+        }
+    }
+}
+
+fn term_banner(t: Id<terms>) {
+    term_puts(t, "Chrox 1.0 (kernel written in Fascon 1.0)  /  type help for the commands\n");
+    term_puts(t, "日本語入力: 半角/全角 キー（US 配列は Alt+` か Ctrl+Space）\n");
+}
+
+// 1 バイトを今の行へ（改行で次の行。表示幅があふれたら折り返す） / one byte into the current line
+fn term_byte(t: Id<terms>, b: u8) {
+    if let Some(v) = terms.get_mut(t) {
+        let cur = ((v.head + v.count - 1) % TERM_LINES) as usize;
+        if b == 10 {
+            let nxt = ((v.head + v.count) % TERM_LINES) as usize;
+            if v.count < TERM_LINES { v.count += 1; } else { v.head = (v.head + 1) % TERM_LINES; }
+            v.llen[nxt] = 0;
+            v.lw[nxt] = 0;
+            return;
+        }
+        if b == 13 { return; }
+        // UTF-8 の先頭バイトで幅を決める（ASCII 8、日本語 16） / width from the lead byte (ASCII 8, Japanese 16)
+        let add: i32 = if b < 0x80 { 8 } else if b >= 0xe2 && b < 0xf0 { 16 } else if b >= 0xc0 && b < 0xe0 { 8 } else { 0 };
+        let full = (v.lw[cur] as i32) + add > TERM_PX || (v.llen[cur] as u32) + 4 >= TERM_LB;
+        if full && add > 0 {
+            let nxt = ((v.head + v.count) % TERM_LINES) as usize;
+            if v.count < TERM_LINES { v.count += 1; } else { v.head = (v.head + 1) % TERM_LINES; }
+            v.llen[nxt] = 0;
+            v.lw[nxt] = 0;
+            v.lines[nxt * 192] = b;
+            v.llen[nxt] = 1;
+            v.lw[nxt] = add as u16;
+            return;
+        }
+        let n = v.llen[cur] as usize;
+        if n < 191 {
+            v.lines[cur * 192 + n] = b;
+            v.llen[cur] = (n + 1) as u8;
+            v.lw[cur] = ((v.lw[cur] as i32) + add) as u16;
+        }
+    }
+}
+
+fn term_puts(t: Id<terms>, s: Str) {
+    for i in 0..s.len() { term_byte(t, s.byte(i)); }
+    term_dirty(t);
+}
+
+fn term_txt(t: Id<terms>, x: &Txt) {
+    for i in 0..x.n { term_byte(t, x.b[i as usize]); }
+    term_dirty(t);
+}
+
+fn term_line(t: Id<terms>, x: &Txt) {
+    term_txt(t, x);
+    term_byte(t, 10);
+}
+
+fn term_bytes(t: Id<terms>, b: &[u8], n: u64) {
+    let lim = min(n, b.len());
+    let mut i: u64 = 0;
+    while i < lim {
+        term_byte(t, b[i]);
+        i += 1;
+    }
+    term_dirty(t);
+}
+
+fn term_dirty(t: Id<terms>) {
+    for w in wins {
+        if wins[w].term == Some(t) { dirty_win(w); }
+    }
+}
+
+fn term_draw(t: Id<terms>, r: &Rect) {
+    fill(r.x, r.y, r.w, r.h, C_TERM_BG);
+    let rows = (r.h - 30) / LINE_H;
+    if let Some(v) = terms.get(t) {
+        let total = v.count as i32;
+        let first = max(total - rows - v.scroll as i32, 0);
+        let mut row: i32 = 0;
+        let mut i = first;
+        while i < total && row < rows {
+            let li = ((v.head + i as u32) % TERM_LINES) as usize;
+            let y = r.y + 8 + row * LINE_H;
+            if clip_hits(r.x, y, r.w, LINE_H) {
+                if let Some(ln) = v.lines.window((li * 192) as u64, 192) {
+                    draw_bytes(r.x + 10, y, ln, v.llen[li] as u64, C_TERM_FG);
+                }
+            }
+            row += 1;
+            i += 1;
+        }
+        // 入力行 / the input line
+        let y = r.y + r.h - 24;
+        fill(r.x, y - 4, r.w, 1, 0x00242c3a);
+        let px = r.x + 10;
+        let pw = text(px, y, if v.busy { "... " } else { "chrox> " }, 0x0034c77b);
+        let iw = draw_bytes(px + pw, y, &v.input, v.ilen as u64, C_WHITE);
+        ime_inline(px + pw + iw, y);
+        if v.scroll > 0 { text(r.x + r.w - 120, r.y + 6, "[scrolled]", C_WARN); }
+    }
+}
+
+fn term_key(t: Id<terms>, code: u32, ch: u32, mods: u32) {
+    if code == K_CHAR {
+        if (mods & MOD_CTRL) != 0 {
+            if ch == 108 || ch == 76 { term_clear(t); }
+            if ch == 99 || ch == 67 {
+                term_puts(t, "^C\n");
+                if let Some(v) = terms.get_mut(t) { v.ilen = 0; v.busy = false; }
+            }
+            return;
+        }
+        let b: [u8; 1] = [ch as u8];
+        term_input(t, &b, 1);
+        return;
+    }
+    if code == K_BKSP {
+        if let Some(v) = terms.get_mut(t) {
+            // UTF-8 の 1 文字ぶん戻る / back one UTF-8 character
+            while v.ilen > 0 {
+                v.ilen -= 1;
+                let b = v.input[v.ilen as usize];
+                if b < 0x80 || b >= 0xc0 { break; }
+            }
+        }
+        term_dirty(t);
+        return;
+    }
+    if code == K_ENTER {
+        term_submit(t);
+        return;
+    }
+    if code == K_UP || code == K_DOWN {
+        term_history(t, code == K_UP);
+        return;
+    }
+    if code == K_PGUP || code == K_PGDN {
+        if let Some(v) = terms.get_mut(t) {
+            if code == K_PGUP { v.scroll = min(v.scroll + 10, v.count); } else { v.scroll = v.scroll.saturating_sub(10); }
+        }
+        term_dirty(t);
+    }
+}
+
+fn term_input(t: Id<terms>, b: &[u8], n: u64) {
+    if let Some(v) = terms.get_mut(t) {
+        let lim = min(n, b.len());
+        let mut i: u64 = 0;
+        while i < lim {
+            if v.ilen < 156 {
+                v.input[v.ilen as usize] = b[i];
+                v.ilen += 1;
+            }
+            i += 1;
+        }
+        v.scroll = 0;
+    }
+    term_dirty(t);
+}
+
+fn term_history(t: Id<terms>, up: bool) {
+    if let Some(v) = terms.get_mut(t) {
+        if v.hcount == 0 { return; }
+        if up { if v.hpos < v.hcount { v.hpos += 1; } } else { v.hpos = v.hpos.saturating_sub(1); }
+        if v.hpos == 0 {
+            v.ilen = 0;
+        } else {
+            let k = ((v.hcount - v.hpos) % 16) as usize;
+            let n = v.hlen[k] as u32;
+            for i in 0..n { v.input[i as usize] = v.hist[k * 160 + i as usize]; }
+            v.ilen = n;
+        }
+    }
+    term_dirty(t);
+}
+
+fn term_clear(t: Id<terms>) {
+    if let Some(v) = terms.get_mut(t) {
+        v.head = 0;
+        v.count = 1;
+        v.llen[0] = 0;
+        v.lw[0] = 0;
+        v.scroll = 0;
+    }
+    term_dirty(t);
+}
+
+// 入力行を確定して実行 / submit and run the input line
+fn term_submit(t: Id<terms>) {
+    let mut line: [u8; 160] = [0; 160];
+    let mut n: u32 = 0;
+    if let Some(v) = terms.get_mut(t) {
+        n = v.ilen;
+        for i in 0..n { line[i as usize] = v.input[i as usize]; }
+        v.ilen = 0;
+        v.scroll = 0;
+        v.hpos = 0;
+        if n > 0 {
+            let k = (v.hcount % 16) as usize;
+            for i in 0..n { v.hist[k * 160 + i as usize] = line[i as usize]; }
+            v.hlen[k] = n as u8;
+            v.hcount += 1;
+        }
+    }
+    let mut echo = tnew();
+    tput(&mut echo, "chrox> ");
+    for i in 0..n { tbyte(&mut echo, line[i as usize]); }
+    term_line(t, &echo);
+    if n > 0 { shell_run(t, &line, n); }
+    term_dirty(t);
+}
+
+// ───── シェル / the shell ─────
+struct Args { s: [u32; 8], l: [u32; 8], n: u32 }
+
+fn split_args(line: &[u8; 160], n: u32) -> Args {
+    let mut a = Args { s: [0; 8], l: [0; 8], n: 0 };
+    let mut i: u32 = 0;
+    while i < n && a.n < 8 {
+        while i < n && line[i as usize] == 32 { i += 1; }
+        if i >= n { break; }
+        let st = i;
+        while i < n && line[i as usize] != 32 { i += 1; }
+        a.s[a.n as usize] = st;
+        a.l[a.n as usize] = i - st;
+        a.n += 1;
+    }
+    a
+}
+
+fn arg_is(line: &[u8; 160], a: &Args, k: u32, w: Str) -> bool {
+    if k >= a.n { return false; }
+    let st = a.s[k as usize];
+    let ln = a.l[k as usize];
+    if ln as usize != w.len() { return false; }
+    for i in 0..ln {
+        if line[(st + i) as usize] != w.byte(i as usize) { return false; }
+    }
+    true
+}
+
+// 10 進の数（なければ dflt） / a decimal number (dflt when absent)
+fn arg_num(line: &[u8; 160], a: &Args, k: u32, dflt: u64) -> u64 {
+    if k >= a.n { return dflt; }
+    let st = a.s[k as usize];
+    let ln = a.l[k as usize];
+    let mut v: u64 = 0;
+    let mut any = false;
+    for i in 0..ln {
+        let c = line[(st + i) as usize];
+        if c < 48 || c > 57 { return dflt; }
+        if v < 100_000_000_000 { v = v * 10 + (c - 48) as u64; }
+        any = true;
+    }
+    if any { v } else { dflt }
+}
+
+// IPv4 の a.b.c.d（だめなら 0） / an IPv4 a.b.c.d (0 when malformed)
+fn arg_ip(line: &[u8; 160], a: &Args, k: u32) -> u32 {
+    if k >= a.n { return 0; }
+    let st = a.s[k as usize];
+    let ln = a.l[k as usize];
+    let mut ip: u32 = 0;
+    let mut part: u32 = 0;
+    let mut dots: u32 = 0;
+    let mut digits: u32 = 0;
+    for i in 0..ln {
+        let c = line[(st + i) as usize];
+        if c == 46 {
+            if digits == 0 || part > 255 { return 0; }
+            ip = (ip << 8) | part;
+            part = 0;
+            digits = 0;
+            dots += 1;
+        } else if c >= 48 && c <= 57 {
+            part = part * 10 + (c - 48) as u32;
+            digits += 1;
+            if digits > 3 { return 0; }
+        } else {
+            return 0;
+        }
+    }
+    if dots != 3 || digits == 0 || part > 255 { return 0; }
+    (ip << 8) | part
+}
+
+fn arg_txt(line: &[u8; 160], a: &Args, k: u32, out: &mut Txt) {
+    if k >= a.n { return; }
+    for i in 0..a.l[k as usize] { tbyte(out, line[(a.s[k as usize] + i) as usize]); }
+}
+
+// k 番目の語から行の終わりまで / from word k to the end of the line
+fn arg_rest(line: &[u8; 160], n: u32, a: &Args, k: u32, out: &mut Txt) {
+    if k >= a.n { return; }
+    let mut i = a.s[k as usize];
+    while i < n {
+        tbyte(out, line[i as usize]);
+        i += 1;
+    }
+}
+
+fn shell_run(t: Id<terms>, line: &[u8; 160], n: u32) {
+    let a = split_args(line, n);
+    if a.n == 0 { return; }
+    if arg_is(line, &a, 0, "help") { sh_help(t); return; }
+    if arg_is(line, &a, 0, "clear") { term_clear(t); return; }
+    if arg_is(line, &a, 0, "about") || arg_is(line, &a, 0, "uname") { sh_about(t); return; }
+    if arg_is(line, &a, 0, "echo") {
+        let mut o = tnew();
+        arg_rest(line, n, &a, 1, &mut o);
+        term_line(t, &o);
+        return;
+    }
+    if arg_is(line, &a, 0, "date") { sh_date(t); return; }
+    if arg_is(line, &a, 0, "uptime") { sh_uptime(t); return; }
+    if arg_is(line, &a, 0, "cpu") || arg_is(line, &a, 0, "cores") { sh_cpu(t); return; }
+    if arg_is(line, &a, 0, "mem") || arg_is(line, &a, 0, "free") { sh_mem(t); return; }
+    if arg_is(line, &a, 0, "pci") || arg_is(line, &a, 0, "lspci") { sh_pci(t); return; }
+    if arg_is(line, &a, 0, "log") || arg_is(line, &a, 0, "dmesg") { sh_log(t, arg_num(line, &a, 1, 30)); return; }
+    if arg_is(line, &a, 0, "kbd") {
+        if arg_is(line, &a, 1, "us") { set_layout(false); term_puts(t, "keyboard: US\n"); }
+        else if arg_is(line, &a, 1, "jis") { set_layout(true); term_puts(t, "keyboard: JIS (106/109)\n"); }
+        else { term_puts(t, if layout_is_jis() { "keyboard: JIS (106/109)   (kbd us | kbd jis)\n" } else { "keyboard: US   (kbd us | kbd jis)\n" }); }
+        return;
+    }
+    if arg_is(line, &a, 0, "ime") {
+        if arg_is(line, &a, 1, "on") { ime_set(true); } else if arg_is(line, &a, 1, "off") { ime_set(false); } else { ime_toggle(); }
+        term_puts(t, if ime_is_on() { "IME: on (romaji -> kana, Space converts, Enter commits)\n" } else { "IME: off\n" });
+        return;
+    }
+    if arg_is(line, &a, 0, "open") {
+        let mut found = false;
+        for app in 1..APP_COUNT {
+            if arg_is(line, &a, 1, app_cmd(app)) {
+                open_app(app);
+                found = true;
+            }
+        }
+        if !found { term_puts(t, "open: terminal monitor editor files settings network about installer browser\n"); }
+        return;
+    }
+    if arg_is(line, &a, 0, "ls") || arg_is(line, &a, 0, "files") { files_list(t); return; }
+    if arg_is(line, &a, 0, "cat") { files_cat(t, line, &a); return; }
+    if arg_is(line, &a, 0, "write") { files_write(t, line, n, &a); return; }
+    if arg_is(line, &a, 0, "rm") { files_rm(t, line, &a); return; }
+    if arg_is(line, &a, 0, "net") || arg_is(line, &a, 0, "ip") || arg_is(line, &a, 0, "ifconfig") { net_status(t); return; }
+    if arg_is(line, &a, 0, "dhcp") { net_request(t, NET_DHCP, 0, 0); return; }
+    if arg_is(line, &a, 0, "ping") {
+        let ip = arg_ip(line, &a, 1);
+        if ip == 0 { term_puts(t, "ping: usage: ping a.b.c.d [count]\n"); return; }
+        net_request(t, NET_PING, ip, arg_num(line, &a, 2, 3));
+        return;
+    }
+    if arg_is(line, &a, 0, "dns") || arg_is(line, &a, 0, "host") || arg_is(line, &a, 0, "nslookup") {
+        if a.n < 2 { term_puts(t, "dns: usage: dns example.com\n"); return; }
+        net_dns(t, line, &a);
+        return;
+    }
+    if arg_is(line, &a, 0, "fw") || arg_is(line, &a, 0, "firewall") { fw_command(t, line, &a); return; }
+    if arg_is(line, &a, 0, "http") || arg_is(line, &a, 0, "get") {
+        if a.n < 2 { term_puts(t, "http: usage: http a.b.c.d[:port] [/path]   (plain HTTP/1.1; HTTPS needs TLS 1.3, not in Chrox 1.0)\n"); return; }
+        net_http(t, line, &a);
+        return;
+    }
+    if arg_is(line, &a, 0, "audio") || arg_is(line, &a, 0, "beep") || arg_is(line, &a, 0, "tone") { audio_command(t, line, &a); return; }
+    if arg_is(line, &a, 0, "hpc") || arg_is(line, &a, 0, "bench") { hpc_command(t, line, &a); return; }
+    if arg_is(line, &a, 0, "disk") || arg_is(line, &a, 0, "lsblk") || arg_is(line, &a, 0, "gpt") { disk_command(t, line, &a); return; }
+    if arg_is(line, &a, 0, "install") { install_command(t, line, &a); return; }
+    if arg_is(line, &a, 0, "rng") || arg_is(line, &a, 0, "random") { sh_rng(t); return; }
+    if arg_is(line, &a, 0, "js") || arg_is(line, &a, 0, "wine") || arg_is(line, &a, 0, "tls") || arg_is(line, &a, 0, "wifi") || arg_is(line, &a, 0, "bluetooth") || arg_is(line, &a, 0, "gpu") {
+        sh_roadmap(t, line, &a);
+        return;
+    }
+    if arg_is(line, &a, 0, "selftest") { selftest_run(t); return; }
+    if arg_is(line, &a, 0, "reboot") || arg_is(line, &a, 0, "restart") { do_reboot(); return; }
+    if arg_is(line, &a, 0, "shutdown") || arg_is(line, &a, 0, "poweroff") || arg_is(line, &a, 0, "halt") { do_shutdown(); return; }
+    let mut o = tnew();
+    arg_txt(line, &a, 0, &mut o);
+    tput(&mut o, ": command not found (help lists the commands)");
+    term_line(t, &o);
+}
+
+fn app_cmd(app: u32) -> Str {
+    if app == APP_TERM { "terminal" } else if app == APP_MON { "monitor" } else if app == APP_EDIT { "editor" }
+    else if app == APP_FILES { "files" } else if app == APP_SET { "settings" } else if app == APP_NET { "network" }
+    else if app == APP_ABOUT { "about" } else if app == APP_INSTALL { "installer" } else if app == APP_BROWSER { "browser" } else { "?" }
+}
+
+fn sh_help(t: Id<terms>) {
+    term_puts(t, "system   about  date  uptime  cpu  mem  pci  log [n]  rng  selftest  reboot  shutdown\n");
+    term_puts(t, "desktop  open <app>  kbd us|jis  ime on|off  clear  echo <text>\n");
+    term_puts(t, "files    ls  cat <name>  write <name> <text>  rm <name>   (RAM files; the editor saves here)\n");
+    term_puts(t, "network  net  dhcp  ping a.b.c.d [n]  dns <name>  http <host>[:port] [/path]\n");
+    term_puts(t, "         fw [on|off|allow <port>|deny <port>|ping on|off]   (stateful firewall at the NIC)\n");
+    term_puts(t, "audio    audio [status] | tone [hz] [s] | audio test [s] | audio 3d [s] | audio chime | audio stop\n         audio mode bitperfect|3d | audio rate <hz> | audio bits 16|20|24|32 | audio volume 0-100 (3D only)\n");
+    term_puts(t, "compute  hpc bench | hpc mandel   (parallel work on cores 3 and up)\n");
+    term_puts(t, "storage  disk [rescan]  install [plan]  install dualboot yes  install clean ERASE   (NVMe installer)\n");
+    term_puts(t, "roadmap  js  wine  tls  wifi  bluetooth  gpu   (what is not in Chrox 1.0 yet)\n");
+}
+
+fn sh_about(t: Id<terms>) {
+    let mut o = tnew();
+    tput(&mut o, "Chrox 1.0 x86_64 (");
+    tput(&mut o, if chrox_flag(1) != 0 { "personal" } else { "oss-public" });
+    tput(&mut o, " profile), kernel in Fascon 1.0, BSP pc-x86_64-limine, boot loader Limine (");
+    tput(&mut o, if chrox_cpu_feature(13) != 0 { "UEFI" } else { "BIOS" });
+    tput(&mut o, ")");
+    term_line(t, &o);
+    term_puts(t, "License: Apache-2.0 (Chrox) / MIT OR Apache-2.0 (Fascon); no GPL code is linked. See /LICENSES on the ISO.\n");
+}
+
+fn sh_date(t: Id<terms>) {
+    let mut o = tnew();
+    tnum(&mut o, chrox_rtc(5) as u64);
+    tbyte(&mut o, 45);
+    tnum2(&mut o, chrox_rtc(4) as u64);
+    tbyte(&mut o, 45);
+    tnum2(&mut o, chrox_rtc(3) as u64);
+    tbyte(&mut o, 32);
+    tnum2(&mut o, chrox_rtc(2) as u64);
+    tbyte(&mut o, 58);
+    tnum2(&mut o, chrox_rtc(1) as u64);
+    tbyte(&mut o, 58);
+    tnum2(&mut o, chrox_rtc(0) as u64);
+    tput(&mut o, " (RTC, local time of the firmware clock)");
+    term_line(t, &o);
+}
+
+fn sh_uptime(t: Id<terms>) {
+    let s = timer_now() / max(timer_freq(), 1);
+    let mut o = tnew();
+    tput(&mut o, "up ");
+    tnum(&mut o, s / 3600);
+    tput(&mut o, " h ");
+    tnum(&mut o, (s / 60) % 60);
+    tput(&mut o, " min ");
+    tnum(&mut o, s % 60);
+    tput(&mut o, " s, frames ");
+    for u in ui { tnum(&mut o, ui[u].frame); }
+    term_line(t, &o);
+}
+
+fn sh_cpu(t: Id<terms>) {
+    let mut o = tnew();
+    for i in 0..48 {
+        let c = chrox_cpu_brand_byte(i);
+        if c >= 32 && c < 127 { tbyte(&mut o, c as u8); }
+    }
+    term_line(t, &o);
+    let mut o2 = tnew();
+    tnum(&mut o2, cpu_count() as u64);
+    tput(&mut o2, " of ");
+    tnum(&mut o2, chrox_cpu_listed_count() as u64);
+    tput(&mut o2, " cores online. Roles: core 0 screen + input, core 1 audio, core 2 network, 3+ compute");
+    term_line(t, &o2);
+    let mut o3 = tnew();
+    tput(&mut o3, "ISA:");
+    if chrox_cpu_feature(1) != 0 { tput(&mut o3, " AVX2"); }
+    if chrox_cpu_feature(2) != 0 { tput(&mut o3, " FMA3"); }
+    if chrox_cpu_feature(3) != 0 { tput(&mut o3, " AVX-VNNI"); }
+    if chrox_cpu_feature(4) != 0 { tput(&mut o3, " AVX-512"); }
+    if chrox_cpu_feature(5) != 0 { tput(&mut o3, " AES-NI"); }
+    if chrox_cpu_feature(6) != 0 { tput(&mut o3, " SHA"); }
+    if chrox_cpu_feature(7) != 0 { tput(&mut o3, " RDRAND"); }
+    if chrox_cpu_feature(8) != 0 { tput(&mut o3, " RDSEED"); }
+    if chrox_cpu_feature(16) != 0 { tput(&mut o3, " VAES"); }
+    if chrox_cpu_feature(9) != 0 { tput(&mut o3, " x2APIC"); }
+    if chrox_cpu_feature(10) != 0 { tput(&mut o3, " 1GiB-pages"); }
+    if chrox_cpu_feature(11) != 0 { tput(&mut o3, " hybrid(P/E)"); }
+    term_line(t, &o3);
+    let mut o4 = tnew();
+    tput(&mut o4, "IOMMU: ");
+    tput(&mut o4, if chrox_cpu_feature(12) != 0 { "Intel VT-d reported by ACPI (DMA remapping not enabled in 1.0)" } else { "none reported by ACPI" });
+    term_line(t, &o4);
+}
+
+fn sh_mem(t: Id<terms>) {
+    let mut o = tnew();
+    tput(&mut o, "usable RAM ");
+    tnum(&mut o, chrox_mem_usable() >> 20);
+    tput(&mut o, " MiB, own heap blocks ");
+    tnum(&mut o, heap_live_blocks() as u64);
+    tput(&mut o, " (");
+    tnum(&mut o, heap_live_bytes() as u64);
+    tput(&mut o, " bytes); arenas: windows ");
+    tnum(&mut o, wins.len() as u64);
+    tput(&mut o, "/16, terminals ");
+    tnum(&mut o, terms.len() as u64);
+    tput(&mut o, "/3, RAM files ");
+    tnum(&mut o, files.len() as u64);
+    tput(&mut o, "/16");
+    term_line(t, &o);
+}
+
+fn sh_pci(t: Id<terms>) {
+    let n = chrox_pci_count();
+    for i in 0..n {
+        let mut o = tnew();
+        let bdf = chrox_pci_bdf(i);
+        thex(&mut o, (bdf >> 8) as u64, 2);
+        tbyte(&mut o, 58);
+        thex(&mut o, ((bdf >> 3) & 31) as u64, 2);
+        tbyte(&mut o, 46);
+        thex(&mut o, (bdf & 7) as u64, 1);
+        tput(&mut o, "  ");
+        let id = chrox_pci_id(i);
+        thex(&mut o, (id & 0xffff) as u64, 4);
+        tbyte(&mut o, 58);
+        thex(&mut o, (id >> 16) as u64, 4);
+        tput(&mut o, "  ");
+        let c = chrox_pci_class(i);
+        thex(&mut o, c as u64, 6);
+        tput(&mut o, "  ");
+        tput(&mut o, pci_class_name(c));
+        term_line(t, &o);
+    }
+}
+
+fn pci_class_name(c: u32) -> Str {
+    let cls = c >> 16;
+    let sub = (c >> 8) & 255;
+    if cls == 1 && sub == 8 { "NVMe storage" } else if cls == 1 && sub == 6 { "SATA (AHCI)" } else if cls == 1 { "storage" }
+    else if cls == 2 { "network" } else if cls == 3 { "display" } else if cls == 4 && sub == 3 { "audio (HD Audio)" } else if cls == 4 { "multimedia" }
+    else if cls == 6 { "bridge" } else if cls == 12 && sub == 3 { "USB controller" } else if cls == 12 && sub == 5 { "SMBus" }
+    else if cls == 13 { "wireless" } else { "other" }
+}
+
+fn sh_log(t: Id<terms>, lines: u64) {
+    let total = chrox_klog_len();
+    // 最後の lines 行 / the last `lines` lines
+    let mut start = total.saturating_sub(65000);
+    let mut nl: u64 = 0;
+    let mut i = total;
+    while i > start {
+        i -= 1;
+        if chrox_klog_byte(i) == 10 {
+            nl += 1;
+            if nl > lines { start = i + 1; break; }
+        }
+    }
+    let mut o = tnew();
+    let mut k = start;
+    while k < total {
+        let c = chrox_klog_byte(k) as u8;
+        if c == 10 || o.n >= 180 {
+            term_line(t, &o);
+            o = tnew();
+        } else if c >= 32 {
+            tbyte(&mut o, c);
+        }
+        k += 1;
+    }
+    if o.n > 0 { term_line(t, &o); }
+}
+
+fn sh_rng(t: Id<terms>) {
+    let mut o = tnew();
+    tput(&mut o, if chrox_rng_ok() != 0 { "RDSEED / RDRAND: " } else { "no hardware RNG (not for keys): " });
+    for _k in 0..4 {
+        thex(&mut o, chrox_random64(), 16);
+        tbyte(&mut o, 32);
+    }
+    term_line(t, &o);
+}
+
+fn sh_roadmap(t: Id<terms>, line: &[u8; 160], a: &Args) {
+    if arg_is(line, a, 0, "js") {
+        term_puts(t, "JavaScript (QuickJS, MIT): not bundled in Chrox 1.0. The browser keeps every tab at [JS: OFF]; the\n");
+        term_puts(t, "per-tab arena (js_heaps) and the ring 3 sandbox (user_mem + CR3/PCID) are in place for it.\n");
+    } else if arg_is(line, a, 0, "wine") {
+        term_puts(t, "Wine / Linux ABI: not in Chrox 1.0 (no ELF dynamic loader, no Linux system calls yet). Ring 3 processes\n");
+        term_puts(t, "with their own address space and TOCTOU-free system calls are available to build it on.\n");
+    } else if arg_is(line, a, 0, "tls") {
+        term_puts(t, "TLS 1.3 / X25519 + ML-KEM-768: not in Chrox 1.0 (no TLS library is linked). HTTP works, HTTPS does not.\n");
+        term_puts(t, "The RNG (RDSEED/RDRAND), #[secret] arenas and the CA list asset (/assets/cacert.pem) are ready for it.\n");
+    } else if arg_is(line, a, 0, "gpu") {
+        term_puts(t, "GPU: the UEFI GOP / VBE framebuffer is used (write-combining, dirty rectangles with AVX2/AVX-512).\n");
+        term_puts(t, "Native AMD / Intel / virtio-gpu command rings and compute offload are not in Chrox 1.0.\n");
+    } else {
+        term_puts(t, "Wi-Fi / Bluetooth: not in Chrox 1.0. Vendor firmware is never put into the oss-public image;\n");
+        term_puts(t, "chrox-fetch-firmware (on the ISO) explains how to get it for the personal profile.\n");
+    }
+}
